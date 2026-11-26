@@ -9,6 +9,7 @@ import { User } from '../models/user.model.js';
 import mongoose from 'mongoose';
 import { queryInvoices } from '../services/invoice.service.js';
 //import { Invoice } from "../models/invoice.model.js"
+import { ApiError } from '../utils/responseHandler.js';
 
 export const createProduct = async (data, session = null) => {
   try {
@@ -364,19 +365,9 @@ const adjustProductStockForSale = async (data, session = null) => {
     rate = 0,
 
     saleId = null,
-    purchaseId = null, // rarely needed on sale side, kept for consistency
-
-    salePrice,
-    purchasePrice,
-    sellingDiscount,
-    purchaseDiscount,
+    purchaseId = null,
 
     remarks = '',
-
-    hsn,
-    isTaxInclusive = false,
-    isPurchaseTaxInclusive = false,
-    gstRate,
   } = data;
 
   // ==========================
@@ -385,7 +376,7 @@ const adjustProductStockForSale = async (data, session = null) => {
   const product = await Product.findById(productId).session(session);
 
   if (!product) {
-    throw new Error(`Product not found: ${productId}`);
+    throw new ApiError(404, `Product not found: ${productId}`);
   }
 
   // ==========================
@@ -399,53 +390,32 @@ const adjustProductStockForSale = async (data, session = null) => {
     throw new Error(`Invalid numeric values for product ${productId}`);
   }
 
-  // console.log('a', safeQuantity);
-
   // ==========================
-  // UPDATE CURRENT STOCK
+  // ATOMIC STOCK UPDATE
+  // negative quantity = OUT (sale e stock kome)
   // ==========================
-  product.currentStock += safeQuantity; // negative quantity = OUT (deduct on sale)
+  const mustCheckStock = safeQuantity < 0 && (await isStockManagementOn(product.store, session));
 
-  // // ==========================
-  // // UPDATE PRODUCT INFO
-  // // ==========================
-  // if (salePrice !== undefined) {
-  //   product.sellingPrice = salePrice;
-  // }
+  const filter = { _id: product._id };
+  if (mustCheckStock) {
+    filter.currentStock = { $gte: Math.abs(safeQuantity) };
+  }
 
-  // if (purchasePrice !== undefined) {
-  //   product.costPrice = purchasePrice;
-  // }
+  const updatedProduct = await Product.findOneAndUpdate(
+    filter,
+    { $inc: { currentStock: safeQuantity } },
+    { new: true, session }
+  );
 
-  // if (sellingDiscount !== undefined) {
-  //   product.discountPrice = sellingDiscount;
-  // }
-
-  // if (purchaseDiscount !== undefined) {
-  //   product.purchaseDiscount = purchaseDiscount;
-  // }
-
-  // if (hsn) {
-  //   product.hsn = hsn;
-  // }
-
-  // if (isTaxInclusive !== undefined) {
-  //   product.isTaxInclusive = isTaxInclusive;
-  // }
-
-  // if (isPurchaseTaxInclusive !== undefined) {
-  //   product.isPurchaseTaxInclusive = isPurchaseTaxInclusive;
-  // }
-
-  // if (gstRate !== undefined) {
-  //   product.gstRate = gstRate;
-  //   product.purchaseGstRate = gstRate;
-  // }
-
-  // ==========================
-  // SAVE PRODUCT
-  // ==========================
-  await product.save({ session });
+  if (!updatedProduct) {
+    throw new ApiError(400, 'Insufficient stock', [
+      {
+        source: 'body',
+        field: 'items',
+        message: `Insufficient stock for ${product.name}. Available: ${Number(product.currentStock || 0)}, Required: ${Math.abs(safeQuantity)}, Available: ${Math.max(Number(product.currentStock || 0), 0)}, Available: ${Math.max(Number(product.currentStock || 0), 0)}`,
+      },
+    ]);
+  }
 
   // ==========================
   // CREATE STOCK TRANSACTION
@@ -464,13 +434,11 @@ const adjustProductStockForSale = async (data, session = null) => {
     remarks,
   });
 
-  // ==========================
-  // SAVE TRANSACTION
-  // ==========================
   return stockTransaction.save({ session });
 };
 
 export { adjustProductStockForSale };
+
 
 export const reverseStockAfterPurchaseDelete = async (purchase, session = null) => {
   const { items = [], date, _id: purchaseId } = purchase;
@@ -526,7 +494,15 @@ export const adjustProductStock = async (data, session = null) => {
     hsn,
     isPurchaseTaxInclusive,
     gstRate,
+
+    // true dile stock minus check skip hobe (special case er jonno)
+    skipStockCheck = false,
   } = data;
+
+  const qty = Number(quantity);
+  if (!Number.isFinite(qty)) {
+    throw new ApiError(400, 'Invalid quantity');
+  }
 
   // ==========================
   // FIND PRODUCT
@@ -534,56 +510,55 @@ export const adjustProductStock = async (data, session = null) => {
   const product = await Product.findById(productId).session(session);
 
   if (!product) {
-    throw new Error('Product not found');
+    throw new ApiError(404, 'Product not found');
   }
 
   // ==========================
-  // UPDATE CURRENT STOCK
+  // PURCHASE-SIDE PRODUCT INFO ONLY
+  // Sale-side fields kokhono touch kora hobe na.
   // ==========================
-  product.currentStock += quantity;
+  const setFields = {};
 
-  // ==========================
-  // UPDATE PURCHASE-SIDE PRODUCT INFO ONLY
-  // Sale-side fields (sellingPrice, discount*, isTaxInclusive, gstRate)
-  // kokhono ekhane touch kora hobe na.
-  // ==========================
-  if (purchasePrice !== undefined) {
-    product.costPrice = purchasePrice;
-  }
-
-  if (mrp !== undefined) {
-    product.mrp = mrp;
-  }
-
-  if (purchaseDiscount !== undefined) {
-    product.purchaseDiscount = purchaseDiscount;
-  }
-
-  if (purchaseDiscountType !== undefined) {
-    product.purchaseDiscountType = purchaseDiscountType;
-  }
-
-  if (purchaseDiscountPercentage !== undefined) {
-    product.purchaseDiscountPercentage = purchaseDiscountPercentage;
-  }
-
-  if (hsn) {
-    product.hsn = hsn;
-  }
-
-  if (isPurchaseTaxInclusive !== undefined) {
-    product.isPurchaseTaxInclusive = isPurchaseTaxInclusive;
-  }
-
-  // purchase er gstRate shudhu purchaseGstRate e jabe
-  if (gstRate !== undefined) {
-    product.purchaseGstRate = gstRate;
-  }
+  if (purchasePrice !== undefined) setFields.costPrice = purchasePrice;
+  if (mrp !== undefined) setFields.mrp = mrp;
+  if (purchaseDiscount !== undefined) setFields.purchaseDiscount = purchaseDiscount;
+  if (purchaseDiscountType !== undefined) setFields.purchaseDiscountType = purchaseDiscountType;
+  if (purchaseDiscountPercentage !== undefined) setFields.purchaseDiscountPercentage = purchaseDiscountPercentage;
+  if (hsn) setFields.hsn = hsn;
+  if (isPurchaseTaxInclusive !== undefined) setFields.isPurchaseTaxInclusive = isPurchaseTaxInclusive;
+  if (gstRate !== undefined) setFields.purchaseGstRate = gstRate;
 
   // ==========================
-  // SAVE PRODUCT
+  // ATOMIC STOCK UPDATE
+  // OUT + stockManagement ON hole currentStock >= required condition thakbe
   // ==========================
-  await product.save({ session });
+  const mustCheckStock = qty < 0 && !skipStockCheck && (await isStockManagementOn(product.store, session));
+
+  const filter = { _id: product._id };
+  if (mustCheckStock) {
+    filter.currentStock = { $gte: Math.abs(qty) };
+  }
+
+  const update = { $inc: { currentStock: qty } };
+  if (Object.keys(setFields).length) {
+    update.$set = setFields;
+  }
+
+  const updatedProduct = await Product.findOneAndUpdate(filter, update, {
+    new: true,
+    session,
+    runValidators: true,
+  });
+
+  if (!updatedProduct) {
+    throw new ApiError(400, 'Insufficient stock', [
+      {
+        source: 'body',
+        field: 'quantity',
+        message: `Insufficient stock for ${product.name}. Available: ${Number(product.currentStock || 0)}, Required: ${Math.abs(qty)}`,
+      },
+    ]);
+  }
 
   // ==========================
   // CREATE STOCK TRANSACTION
@@ -594,12 +569,12 @@ export const adjustProductStock = async (data, session = null) => {
     batch: batchId,
     date,
     transactionType: transactionType || 'MANUAL',
-    quantity: Math.abs(quantity),
-    direction: quantity >= 0 ? 'IN' : 'OUT',
+    quantity: Math.abs(qty),
+    direction: qty >= 0 ? 'IN' : 'OUT',
     rate,
     purchaseId,
     saleId,
-    totalAmount: rate * Math.abs(quantity),
+    totalAmount: rate * Math.abs(qty),
     remarks,
   });
 
@@ -1376,4 +1351,71 @@ export const querySalesReport = async (store, filters = {}, options = {}) => {
   ]);
 
   return result;
+};
+
+/**
+ * Stock management ON thakle, requested quantity gulo available stock er moddhe ache kina check kore.
+ * Same product multiple line e thakle quantity jog kore check kore.
+ *
+ * @param {Object} params
+ * @param {ObjectId|string} params.storeId
+ * @param {Array} params.items            - [{ product, name, quantity }]
+ * @param {Object} params.session         - mongoose session
+ * @param {Map}    [params.alreadyReserved] - edit er somoy purono quantity (productId -> qty) ferot dewar jonno
+ */
+
+const isStockManagementOn = async (storeId, session = null) => {
+  const store = await Store.findById(storeId).select('settings.stockManagement').session(session).lean();
+  return !!store?.settings?.stockManagement;
+};
+
+/**
+ * Stock management ON thakle, requested quantity gulo available stock er moddhe ache kina check kore.
+ * Same product multiple line e thakle quantity jog kore check kore.
+ *
+ * @param {Object} params
+ * @param {ObjectId|string} params.storeId
+ * @param {Array} params.items            - [{ product, name, quantity }]
+ * @param {Object} params.session         - mongoose session
+ * @param {Map}    [params.alreadyReserved] - edit er somoy purono quantity (productId -> qty) ferot dewar jonno
+ */
+export const assertSufficientStock = async ({ storeId, items, session, alreadyReserved = new Map() }) => {
+  if (!(await isStockManagementOn(storeId, session))) return; // stock management OFF -> kono check nai
+
+  // Same product multiple line e thakle quantity merge koro
+  const requiredMap = new Map();
+  for (const item of items) {
+    if (!item.product) continue;
+    const pid = String(item.product);
+    requiredMap.set(pid, (requiredMap.get(pid) || 0) + Number(item.quantity || 0));
+  }
+
+  if (!requiredMap.size) return;
+
+  const products = await Product.find({
+    _id: { $in: Array.from(requiredMap.keys()) },
+    store: storeId,
+  })
+    .select('name currentStock')
+    .session(session);
+
+  const errors = [];
+
+  for (const product of products) {
+    const pid = String(product._id);
+    const required = requiredMap.get(pid) || 0;
+    const available = Number(product.currentStock || 0) + (alreadyReserved.get(pid) || 0);
+
+    if (available - required < 0) {
+      errors.push({
+        source: 'body',
+        field: 'items',
+        message: `Insufficient stock for ${product.name}. Available: ${Math.max(available, 0)}, Required: ${required}`,
+      });
+    }
+  }
+
+  if (errors.length) {
+    throw new ApiError(400, 'Insufficient stock', errors);
+  }
 };

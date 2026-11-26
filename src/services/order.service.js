@@ -5,6 +5,7 @@ import { Customer } from '../models/customer.model.js';
 import { ApiError } from '../utils/responseHandler.js';
 import { handleDuplicateKeyError } from '../utils/dbErrorHandler.js';
 import { createInvoice } from './invoice.service.js';
+import { assertSufficientStock } from './product.service.js';
 
 export const createOrder = async (body) => {
   const session = await mongoose.startSession();
@@ -70,6 +71,13 @@ export const createOrder = async (body) => {
         total,
       });
     }
+
+    // ✅ Stock check (stockManagement ON thakle)
+    await assertSufficientStock({
+      storeId: body.store,
+      items: orderItems,
+      session,
+    });
 
     const order = await Order.create(
       [
@@ -188,11 +196,17 @@ export const updateOrder = async (orderId, data) => {
       });
     }
 
+    // ✅ Stock check (stockManagement ON thakle)
+    await assertSufficientStock({
+      storeId: order.store,
+      items: orderItems,
+      session,
+    });
+
     order.set({
       orderNumber: data.orderNumber,
       orderDate: data.orderDate,
 
-      // Client pathale update hobe (empty value clear kore), na pathale purono value thakbe
       ...(Object.prototype.hasOwnProperty.call(data, 'deliveryDate') && {
         deliveryDate: data.deliveryDate ? new Date(data.deliveryDate) : null,
       }),

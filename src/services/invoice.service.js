@@ -5,7 +5,7 @@ import { ApiError } from '../utils/responseHandler.js';
 import mongoose from 'mongoose';
 import { handleDuplicateKeyError } from '../utils/dbErrorHandler.js';
 import { createTransaction, getTransactionsByInvoice } from './transaction.service.js';
-import { updateStockAfterSale, reverseStockAfterSale, createupdateStockAfterSale } from './product.service.js';
+import { updateStockAfterSale, reverseStockAfterSale, createupdateStockAfterSale, assertSufficientStock } from './product.service.js';
 import { Product } from '../models/product.model.js';
 import { Purchase } from '../models/purchase.model.js';
 import { StockTransaction } from '../models/stockTransaction.model.js';
@@ -15,7 +15,7 @@ import { json } from 'express';
 import { Transaction } from '../models/transaction.model.js';
 import { StockTransactionType } from '../config/constants.js';
 
-//NOTE: Trusting frontend for valid data
+
 export const createInvoice = async (data) => {
   const { items = [] } = data;
   if (!items.length) {
@@ -51,14 +51,6 @@ export const createInvoice = async (data) => {
         if (!product) {
           throw new ApiError(404, `Product not found: ${item.name}`);
         }
-
-        // if (store.settings?.stockManagement && product.currentStock < item.quantity) {
-        //   throw new ApiError(400, `Insufficient stock for ${product.name}`, {
-        //     source: 'body',
-        //     field: 'items',
-        //     message: `${product.name} stock is only ${product.currentStock}, but you are trying to sell ${item.quantity}`,
-        //   });
-        // }
       }
       invoiceItems.push({
         ...item,
@@ -71,7 +63,12 @@ export const createInvoice = async (data) => {
       });
     }
 
-    // console.log('Invoice Items:', JSON.stringify(invoiceItems));
+    // ✅ Stock check (stockManagement ON thakle, minus hote dibe na)
+    await assertSufficientStock({
+      storeId: data.store,
+      items: invoiceItems,
+      session,
+    });
 
     const customerId = await findOrCreateCustomer(
       data.store,
@@ -206,15 +203,26 @@ export const updateInvoice = async (invoiceId, data) => {
 
       invoiceItems.push({
         ...item,
-        // ✅ Always attach product field — resolved or fallback to existing
         product: productId ?? item.product ?? null,
       });
     }
 
-    console.log(
-      '[updateInvoice] resolved items:',
-      JSON.stringify(invoiceItems.map((i) => ({ name: i.name, product: i.product })))
-    );
+    // ✅ Stock check: purono invoice er quantity gulo ferot pawa jabe, tai oigulo add kore check
+    const alreadyReserved = new Map();
+    if (invoice.status !== 'cancelled') {
+      for (const oldItem of invoice.items || []) {
+        if (!oldItem.product) continue;
+        const pid = String(oldItem.product);
+        alreadyReserved.set(pid, (alreadyReserved.get(pid) || 0) + Number(oldItem.quantity || 0));
+      }
+    }
+
+    await assertSufficientStock({
+      storeId: invoice.store,
+      items: invoiceItems,
+      session,
+      alreadyReserved,
+    });
 
     // --- Step 2: Update or re-link customer ---
     const customerId = await findOrCreateCustomer(
@@ -248,7 +256,8 @@ export const updateInvoice = async (invoiceId, data) => {
     });
     await invoice.save({ session });
 
-       await createTransaction(
+    // --- Step 6: Create new transaction ---
+    await createTransaction(
       {
         store: invoice.store,
         userId: invoice.userId,
@@ -261,12 +270,11 @@ export const updateInvoice = async (invoiceId, data) => {
     );
 
     // --- Step 7: Apply new stock ---
-    // ✅ Pass data from request.body BUT with productIds injected from Step 1
     await updateStockAfterSale(
       {
-        ...data, // all request.body fields (invoiceDate, storeSettings, etc.)
-        _id: invoice._id, // ✅ needed for saleId in stock transaction
-        items: invoiceItems, // ✅ items now have product field attached
+        ...data,
+        _id: invoice._id,
+        items: invoiceItems,
       },
       session
     );

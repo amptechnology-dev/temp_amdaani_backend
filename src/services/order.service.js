@@ -363,6 +363,7 @@ export const queryOrders = async (filter = {}, options = {}) => {
         deliveryDate: 1,
         actualDeliveryDate: 1,
         deliveredBy: 1,
+        deliveredByPhone: 1,
         challanNo: 1,
         challanDate: 1,
         deliveryAddress: 1,
@@ -536,6 +537,7 @@ export const getOrderById = async (id) => {
         deliveryDate: 1,
         actualDeliveryDate: 1,
         deliveredBy: 1,
+        deliveredByPhone: 1,
         challanNo: 1,
         challanDate: 1,
         deliveryAddress: 1,
@@ -562,11 +564,12 @@ export const getOrderById = async (id) => {
   return result[0] || null;
 };
 
-export const changeOrderStatus = async (orderId, data, approvedBy) => {
+export const changeOrderStatus = async (orderId, data, user) => {
   const session = await mongoose.startSession();
   try {
     session.startTransaction();
-    const order = await Order.findById(orderId).session(session);
+
+    const order = await Order.findOne({ _id: orderId, store: user.store }).session(session);
     if (!order) {
       throw new ApiError(404, 'Order not found');
     }
@@ -600,16 +603,20 @@ export const changeOrderStatus = async (orderId, data, approvedBy) => {
 
     switch (status) {
       case 'approved':
-        order.approvedBy = approvedBy;
+        order.approvedBy = user._id;
         order.approvedAt = new Date();
         break;
 
       case 'delivered':
+        // Required (validation e already check hoyeche)
         order.deliveredBy = data.deliveredBy;
-        order.challanNo = data.challanNo;
-        order.challanDate = data.challanDate;
-        order.lorryNumber = data.lorryNumber;
-        order.deliveryAddress = data.deliveryAddress;
+        order.deliveredByPhone = data.deliveredByPhone;
+
+        // Optional
+        order.challanNo = data.challanNo || undefined;
+        order.lorryNumber = data.lorryNumber || undefined;
+        order.challanDate = data.challanDate || new Date();
+        order.deliveryAddress = data.deliveryAddress || order.customerAddress;
 
         // Auto
         order.actualDeliveryDate = new Date();
@@ -622,7 +629,9 @@ export const changeOrderStatus = async (orderId, data, approvedBy) => {
 
     return order;
   } catch (error) {
-    await session.abortTransaction();
+    if (session.inTransaction()) {
+      await session.abortTransaction();
+    }
     throw error;
   } finally {
     await session.endSession();

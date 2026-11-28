@@ -74,35 +74,62 @@ export const changeOrderStatus = {
   body: yup.object().shape({
     status: yup.string().required('Status is required').oneOf(ORDER_STATUS, 'Invalid order status'),
 
-    deliveredBy: yup.string().when('status', {
-      is: 'delivered',
-      then: (schema) => schema.required('Delivered By is required'),
-      otherwise: (schema) => schema.strip(),
-    }),
+    // Required: Delivered By + Phone
+    deliveredBy: yup
+      .string()
+      .trim()
+      .when('status', {
+        is: 'delivered',
+        then: (schema) => schema.required('Delivered By is required'),
+        otherwise: (schema) => schema.strip(),
+      }),
 
-    challanNo: yup.string().when('status', {
-      is: 'delivered',
-      then: (schema) => schema.required('Challan No is required'),
-      otherwise: (schema) => schema.strip(),
-    }),
+    deliveredByPhone: yup
+      .string()
+      .trim()
+      .when('status', {
+        is: 'delivered',
+        then: (schema) =>
+          schema.required('Phone number is required').matches(/^\d{10}$/, 'Enter a valid 10 digit phone number'),
+        otherwise: (schema) => schema.strip(),
+      }),
 
-    challanDate: yup.date().when('status', {
-      is: 'delivered',
-      then: (schema) => schema.required('Challan Date is required'),
-      otherwise: (schema) => schema.strip(),
-    }),
+    // Optional
+    challanNo: yup
+      .string()
+      .trim()
+      .when('status', {
+        is: 'delivered',
+        then: (schema) => schema.optional(),
+        otherwise: (schema) => schema.strip(),
+      }),
 
-    lorryNumber: yup.string().when('status', {
-      is: 'delivered',
-      then: (schema) => schema.required('Lorry Number is required'),
-      otherwise: (schema) => schema.strip(),
-    }),
+    challanDate: yup
+      .date()
+      .nullable()
+      .when('status', {
+        is: 'delivered',
+        then: (schema) => schema.optional(),
+        otherwise: (schema) => schema.strip(),
+      }),
 
-    deliveryAddress: yup.string().when('status', {
-      is: 'delivered',
-      then: (schema) => schema.required('Delivery Address is required'),
-      otherwise: (schema) => schema.strip(),
-    }),
+    lorryNumber: yup
+      .string()
+      .trim()
+      .when('status', {
+        is: 'delivered',
+        then: (schema) => schema.optional(),
+        otherwise: (schema) => schema.strip(),
+      }),
+
+    deliveryAddress: yup
+      .string()
+      .trim()
+      .when('status', {
+        is: 'delivered',
+        then: (schema) => schema.optional(),
+        otherwise: (schema) => schema.strip(),
+      }),
   }),
 };
 

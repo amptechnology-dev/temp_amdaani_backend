@@ -31,6 +31,9 @@ const transactionSchema = new mongoose.Schema(
       enum: ['pending', 'completed', 'failed', 'refunded', 'cancelled'],
       default: 'completed',
     },
+    cancelReason: { type: String, trim: true, maxlength: 200 },
+    cancelledBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    cancelledAt: { type: Date },
   },
   { timestamps: true }
 );

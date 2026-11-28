@@ -112,11 +112,15 @@ const orderSchema = new mongoose.Schema(
       type: String,
       trim: true,
     },
+    deliveredByPhone: {
+      type: String,
+      trim: true,
+    },
 
-    deliveryDate:{
+    deliveryDate: {
       type: Date,
     },
-    actualDeliveryDate:{
+    actualDeliveryDate: {
       type: Date,
     },
 
@@ -141,11 +145,11 @@ const orderSchema = new mongoose.Schema(
       ref: 'Invoice',
     },
 
-    challanNo:{
+    challanNo: {
       type: String,
       trim: true,
     },
-    challanDate:{
+    challanDate: {
       type: Date,
     },
 

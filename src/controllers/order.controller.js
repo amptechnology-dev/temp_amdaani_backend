@@ -106,11 +106,7 @@ export const getOrders = expressAsyncHandler(async (req, res) => {
 export const changeOrderStatus = expressAsyncHandler(async (req, res) => {
   const { id } = req.params;
 
-  const order = await orderService.changeOrderStatus(
-    id,
-    req.body,
-    req.user._id
-  );
+  const order = await orderService.changeOrderStatus(id, req.body, req.user);
 
   if (!order) {
     throw new ApiError(404, 'Order not found!', [
@@ -122,11 +118,7 @@ export const changeOrderStatus = expressAsyncHandler(async (req, res) => {
     ]);
   }
 
-  return new ApiResponse(
-    200,
-    order,
-    'Order status updated successfully'
-  ).send(res);
+  return new ApiResponse(200, order, 'Order status updated successfully').send(res);
 });
 
 export const createInvoiceFromOrder = expressAsyncHandler(async (req, res) => {

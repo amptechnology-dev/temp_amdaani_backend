@@ -33,5 +33,14 @@ export const deleteTransaction = async (transactionId) => {
 };
 
 export const cancelAllTransactionsForInvoice = async (invoiceId) => {
-  return await Transaction.updateMany({ invoice: invoiceId }, { $set: { status: 'cancelled' } });
+  return await Transaction.updateMany(
+    { invoice: invoiceId, status: { $ne: 'cancelled' } },
+    {
+      $set: {
+        status: 'cancelled',
+        cancelReason: 'Invoice cancelled',
+        cancelledAt: new Date(),
+      },
+    }
+  );
 };

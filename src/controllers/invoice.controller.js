@@ -34,7 +34,7 @@ export const createInvoice = expressAsyncHandler(async (req, res) => {
 });
 
 export const updateInvoice = expressAsyncHandler(async (req, res) => {
-  const invoice = await invoiceService.updateInvoice(req.params.id, req.body);
+  const invoice = await invoiceService.updateInvoice(req.params.id, req.body, req.user);
   if (!invoice) {
     throw new ApiError(404, 'Invoice not found!', [{ source: 'params', field: 'id', message: 'Invoice not found' }]);
   }
@@ -639,6 +639,31 @@ export const removePaymentFromInvoice = expressAsyncHandler(async (req, res) => 
 
   const updatedInvoice = await invoiceService.modifyDueAmount(payment.invoice, amountPaid, amountDue);
   return new ApiResponse(200, updatedInvoice, 'Payment removed successfully').send(res);
+});
+
+export const reversePayment = expressAsyncHandler(async (req, res) => {
+  const { paymentId } = req.params;
+  const reason = String(req.body?.reason || '').trim();
+
+  if (reason.length < 3) {
+    throw new ApiError(400, 'Reason is required (minimum 3 characters).', [
+      { source: 'body', field: 'reason', message: 'Reason is required (minimum 3 characters)' },
+    ]);
+  }
+
+  if (reason.length > 200) {
+    throw new ApiError(400, 'Reason cannot exceed 200 characters.', [
+      { source: 'body', field: 'reason', message: 'Reason cannot exceed 200 characters' },
+    ]);
+  }
+
+  const result = await invoiceService.reversePaymentOnInvoice(paymentId, {
+    store: req.user.store,
+    reason,
+    user: req.user,
+  });
+
+  return new ApiResponse(200, result, 'Payment reversed successfully').send(res);
 });
 
 export const getCustomerReport = expressAsyncHandler(async (req, res) => {

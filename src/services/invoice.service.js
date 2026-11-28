@@ -5,7 +5,12 @@ import { ApiError } from '../utils/responseHandler.js';
 import mongoose from 'mongoose';
 import { handleDuplicateKeyError } from '../utils/dbErrorHandler.js';
 import { createTransaction, getTransactionsByInvoice } from './transaction.service.js';
-import { updateStockAfterSale, reverseStockAfterSale, createupdateStockAfterSale, assertSufficientStock } from './product.service.js';
+import {
+  updateStockAfterSale,
+  reverseStockAfterSale,
+  createupdateStockAfterSale,
+  assertSufficientStock,
+} from './product.service.js';
 import { Product } from '../models/product.model.js';
 import { Purchase } from '../models/purchase.model.js';
 import { StockTransaction } from '../models/stockTransaction.model.js';
@@ -14,7 +19,6 @@ import { Store } from '../models/store.model.js';
 import { json } from 'express';
 import { Transaction } from '../models/transaction.model.js';
 import { StockTransactionType } from '../config/constants.js';
-
 
 export const createInvoice = async (data) => {
   const { items = [] } = data;
@@ -172,7 +176,7 @@ export const createInvoice = async (data) => {
   }
 };
 
-export const updateInvoice = async (invoiceId, data) => {
+export const updateInvoice = async (invoiceId, data, user = null) => {
   const { items = [] } = data;
 
   if (!items.length) {
@@ -182,6 +186,8 @@ export const updateInvoice = async (invoiceId, data) => {
       message: 'Invoice must have at least one item',
     });
   }
+
+  const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 
   const session = await mongoose.startSession();
 
@@ -244,30 +250,55 @@ export const updateInvoice = async (invoiceId, data) => {
     // --- Step 3: Reverse old stock ---
     await reverseStockAfterSale(invoice, session);
 
-    // --- Step 4: Reverse old transaction ---
-    await Transaction.deleteMany({ invoice: invoice._id }, { session });
+    // --- Step 4: Existing active payments er total (transaction DELETE kora hobe na) ---
+    const paidAgg = await Transaction.aggregate([
+      { $match: { invoice: invoice._id, status: 'completed' } },
+      { $group: { _id: null, total: { $sum: '$amount' } } },
+    ]).session(session);
+
+    const existingPaid = round2(paidAgg[0]?.total || 0);
+
+    // Form theke notun amountPaid ashle seta, na hole existing paid e thakbe
+    const requestedPaid =
+      data.amountPaid !== undefined && data.amountPaid !== null ? round2(data.amountPaid) : existingPaid;
+
+    // Edit diye payment komano jabe na, Reverse Payment use korte hobe
+    if (requestedPaid < existingPaid) {
+      throw new ApiError(400, 'Paid amount cannot be reduced while editing an invoice.', [
+        {
+          source: 'body',
+          field: 'amountPaid',
+          message: `₹${existingPaid} already received. To correct a payment, use "Reverse Payment" in All Transactions.`,
+        },
+      ]);
+    }
+
+    const extraPayment = round2(requestedPaid - existingPaid);
 
     // --- Step 5: Update invoice fields ---
     invoice.set({
       ...data,
       items: invoiceItems,
       customer: customerId,
+      amountPaid: requestedPaid,
       edited: true,
     });
     await invoice.save({ session });
 
-    // --- Step 6: Create new transaction ---
-    await createTransaction(
-      {
-        store: invoice.store,
-        userId: invoice.userId,
-        invoice: invoice._id,
-        amount: invoice.amountPaid,
-        paymentMethod: invoice.paymentMethod,
-        note: invoice.paymentNote,
-      },
-      session
-    );
+    // --- Step 6: Shudhu extra payment hole notun transaction (delta) ---
+    if (extraPayment > 0) {
+      await createTransaction(
+        {
+          store: invoice.store,
+          userId: user?._id || invoice.userId,
+          invoice: invoice._id,
+          amount: extraPayment,
+          paymentMethod: data.paymentMethod || invoice.paymentMethod,
+          note: data.paymentNote || invoice.paymentNote || 'Payment added while editing invoice',
+        },
+        session
+      );
+    }
 
     // --- Step 7: Apply new stock ---
     await updateStockAfterSale(
@@ -282,7 +313,9 @@ export const updateInvoice = async (invoiceId, data) => {
     await session.commitTransaction();
     return invoice;
   } catch (error) {
-    await session.abortTransaction();
+    if (session.inTransaction()) {
+      await session.abortTransaction();
+    }
     throw handleDuplicateKeyError(error) || error;
   } finally {
     await session.endSession();
@@ -305,14 +338,13 @@ export const getInvoiceById = async (id) => {
         pipeline: [
           {
             $project: {
-              name: 1,
-              mobile: 1,
-              address: 1,
-              gstNumber: 1,
-              city: 1,
-              state: 1,
-              country: 1,
-              postalCode: 1,
+              amount: 1,
+              paymentMethod: 1,
+              note: 1,
+              type: 1,
+              status: 1,
+              cancelReason: 1,
+              createdAt: 1,
             },
           },
         ],
@@ -1268,9 +1300,7 @@ export const getProfitLossReport = async (filters = {}) => {
     }
   }
 
-  console.log(
-    `[P&L] purchase costs: ${purchaseCostMap.size}/${neededProducts.size} products in ${Date.now() - t1}ms`
-  );
+  console.log(`[P&L] purchase costs: ${purchaseCostMap.size}/${neededProducts.size} products in ${Date.now() - t1}ms`);
 
   // ── Step 4: calculation (JS) ──────────────────────────────────────────
   const result = [];
@@ -1295,8 +1325,7 @@ export const getProfitLossReport = async (filters = {}) => {
       const divisor = 1 + gst / 100;
 
       // Sale per unit — without GST
-      const saleTaxablePerUnit =
-        total > 0 && qty > 0 ? total / divisor / qty : isIncl && gst > 0 ? sp / divisor : sp;
+      const saleTaxablePerUnit = total > 0 && qty > 0 ? total / divisor / qty : isIncl && gst > 0 ? sp / divisor : sp;
 
       // Sale per unit — with GST
       const saleGrossPerUnit = total > 0 && qty > 0 ? total / qty : isIncl ? sp : sp * divisor;
@@ -2293,4 +2322,100 @@ export const getDueCollectionReport = async ({ store, startDate, endDate, userId
 
     { $sort: { userName: 1 } },
   ]);
+};
+
+export const reversePaymentOnInvoice = async (paymentId, { store, reason, user }) => {
+  if (!mongoose.Types.ObjectId.isValid(paymentId)) {
+    throw new ApiError(400, 'Invalid payment id!');
+  }
+
+  const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
+  const isStaff = user?.role?.name === 'staff';
+
+  const session = await mongoose.startSession();
+
+  try {
+    session.startTransaction();
+
+    // 1) Payment find (store scoped, onno store er data touch korte parbe na)
+    const payment = await Transaction.findOne({ _id: paymentId, store }).session(session);
+
+    if (!payment) {
+      throw new ApiError(404, 'Payment not found!', [
+        { source: 'params', field: 'paymentId', message: 'Payment not found' },
+      ]);
+    }
+
+    if (payment.status === 'cancelled') {
+      throw new ApiError(400, 'This payment is already reversed.');
+    }
+
+    if (!payment.invoice) {
+      throw new ApiError(400, 'This payment is not linked to any invoice.');
+    }
+
+    // 2) Staff sudhu nijer receive kora payment reverse korte parbe
+    if (isStaff && String(payment.userId) !== String(user._id)) {
+      throw new ApiError(403, 'You can only reverse payments recorded by you.');
+    }
+
+    // 3) Invoice find
+    const invoice = await Invoice.findOne({ _id: payment.invoice, store }).select('-items').session(session);
+
+    if (!invoice) {
+      throw new ApiError(404, 'Invoice not found!');
+    }
+
+    if (invoice.status === 'cancelled') {
+      throw new ApiError(400, 'Cannot reverse a payment of a cancelled invoice.');
+    }
+
+    // 4) Atomic guard: double click / 2 ta request ek sathe ashle matro ekta e jitbe
+    const reversed = await Transaction.findOneAndUpdate(
+      { _id: payment._id, status: { $ne: 'cancelled' } },
+      {
+        $set: {
+          status: 'cancelled',
+          cancelReason: reason,
+          cancelledBy: user._id,
+          cancelledAt: new Date(),
+        },
+      },
+      { new: true, session }
+    );
+
+    if (!reversed) {
+      throw new ApiError(409, 'This payment was already reversed. Please refresh.');
+    }
+
+    // 5) Invoice amounts restore
+    const paymentAmount = Number(payment.amount || 0);
+    const newAmountPaid = Math.max(0, round2((invoice.amountPaid || 0) - paymentAmount));
+    const newAmountDue = Math.max(0, round2((invoice.amountDue || 0) + paymentAmount));
+
+    const newPaymentStatus = newAmountPaid <= 0 ? 'unpaid' : newAmountDue <= 0 ? 'paid' : 'partial';
+
+    const updatedInvoice = await Invoice.findByIdAndUpdate(
+      invoice._id,
+      {
+        $set: {
+          amountPaid: newAmountPaid,
+          amountDue: newAmountDue,
+          paymentStatus: newPaymentStatus,
+        },
+      },
+      { new: true, session }
+    ).select('-items');
+
+    await session.commitTransaction();
+
+    return { invoice: updatedInvoice, payment: reversed };
+  } catch (error) {
+    if (session.inTransaction()) {
+      await session.abortTransaction();
+    }
+    throw error;
+  } finally {
+    await session.endSession();
+  }
 };

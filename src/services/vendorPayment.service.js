@@ -1,5 +1,6 @@
 import { VendorPayment } from '../models/vendorPayment.model.js';
 import { ApiError } from '../utils/responseHandler.js';
+import mongoose from 'mongoose';
 
 export const createVendorPayment = async (paymentData, session = null) => {
   const payment = new VendorPayment(paymentData);
@@ -99,4 +100,20 @@ export const updateVendorPayment = async (data, session = null) => {
     });
     await payment.save(session ? { session } : undefined);
   }
+};
+
+export const getVendorPaymentsByPurchaseID = async (purchaseId, linkedIds = []) => {
+  const purchaseObjectId = new mongoose.Types.ObjectId(purchaseId);
+
+  const validLinkedIds = (linkedIds || [])
+    .map((t) => t?._id ?? t)
+    .filter((id) => mongoose.Types.ObjectId.isValid(id))
+    .map((id) => new mongoose.Types.ObjectId(id));
+
+  const conditions = [{ purchase: purchaseObjectId }];
+  if (validLinkedIds.length > 0) {
+    conditions.push({ _id: { $in: validLinkedIds } });
+  }
+
+  return VendorPayment.find({ $or: conditions }).sort({ createdAt: -1 }).lean();
 };

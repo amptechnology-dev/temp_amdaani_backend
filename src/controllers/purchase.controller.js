@@ -9,8 +9,11 @@ import * as invoiceService from '../services/invoice.service.js';
 import {
   deleteVendorPayment,
   getVendorPaymentsByStore,
+  getVendorPaymentsByPurchase,
   updateVendorPaymentStatus,
+  getVendorPaymentsByPurchaseID,
 } from '../services/vendorPayment.service.js';
+import mongoose from 'mongoose';
 import { Purchase } from '../models/purchase.model.js';
 
 export const createPurchase = expressAsyncHandler(async (req, res) => {
@@ -124,6 +127,27 @@ export const getAllVendorPaymentsByStore = expressAsyncHandler(async (req, res) 
   const transactions = await getVendorPaymentsByStore(req.user.store, parsedStartDate, parsedEndDate);
 
   return new ApiResponse(200, transactions, 'Payments fetched successfully').send(res);
+});
+
+export const getTransactionsByPurchase = expressAsyncHandler(async (req, res) => {
+  const { purchaseId } = req.params;
+
+  if (!mongoose.Types.ObjectId.isValid(purchaseId)) {
+    throw new ApiError(400, 'Invalid purchase id.');
+  }
+
+  const purchase = await Purchase.findOne({ _id: purchaseId, store: req.user.store })
+    .select('_id transactions')
+    .lean();
+
+  if (!purchase) {
+    throw new ApiError(404, 'Purchase not found!', [
+      { source: 'params', field: 'purchaseId', message: 'Purchase not found' },
+    ]);
+  }
+
+  const payments = await getVendorPaymentsByPurchase(purchaseId, purchase.transactions);
+  return new ApiResponse(200, payments, 'Purchase payments fetched successfully').send(res);
 });
 
 export const getLastPurchase = expressAsyncHandler(async (req, res) => {

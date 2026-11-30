@@ -776,3 +776,24 @@ export const getDueCollectionReport = expressAsyncHandler(async (req, res) => {
 
   return new ApiResponse(200, report, 'Due collection report fetched successfully').send(res);
 });
+
+export const getTransactionsByInvoice = expressAsyncHandler(async (req, res) => {
+  const { invoiceId } = req.params;
+
+  if (!mongoose.Types.ObjectId.isValid(invoiceId)) {
+    throw new ApiError(400, 'Invalid invoice id.');
+  }
+
+  const invoice = await Invoice.findOne({ _id: invoiceId, store: req.user.store })
+    .select('_id transactions')
+    .lean();
+
+  if (!invoice) {
+    throw new ApiError(404, 'Invoice not found!', [
+      { source: 'params', field: 'invoiceId', message: 'Invoice not found' },
+    ]);
+  }
+
+  const transactions = await transactionService.getTransactionsByInvoice(invoiceId, invoice.transactions);
+  return new ApiResponse(200, transactions, 'Invoice transactions fetched successfully').send(res);
+});

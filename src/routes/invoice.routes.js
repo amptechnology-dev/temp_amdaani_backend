@@ -25,6 +25,7 @@ router.get('/stock-report',requireFeature('reports'), invoiceController.getItemS
 router.post('/add-payment/:invoiceId', validate(invoiceSchema.addPayment), invoiceController.addPayment);
 router.put('/status/:id', validate(invoiceSchema.changeInvoiceStatus), invoiceController.changeInvoiceStatus);
 router.get('/transactions', invoiceController.getTransactionsByStore);
+router.get('/transactions/:invoiceId', invoiceController.getTransactionsByInvoice);
 router.delete('/remove-payment/:paymentId', invoiceController.removePaymentFromInvoice);
 router.put('/payment/:paymentId/reverse', invoiceController.reversePayment);
 router.get('/customer-wise-report',requireFeature('reports'), invoiceController.getCustomerReport);

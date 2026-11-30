@@ -44,3 +44,20 @@ export const cancelAllTransactionsForInvoice = async (invoiceId) => {
     }
   );
 };
+
+export const getTransactionsByInvoiceID = async (invoiceId, linkedIds = []) => {
+  const invoiceObjectId = new mongoose.Types.ObjectId(invoiceId);
+
+  // Invoice document-er transactions array-te ja ache (id ba populated object, duto-i handle hobe)
+  const validLinkedIds = (linkedIds || [])
+    .map((t) => t?._id ?? t)
+    .filter((id) => mongoose.Types.ObjectId.isValid(id))
+    .map((id) => new mongoose.Types.ObjectId(id));
+
+  const conditions = [{ invoice: invoiceObjectId }];
+  if (validLinkedIds.length > 0) {
+    conditions.push({ _id: { $in: validLinkedIds } });
+  }
+
+  return Transaction.find({ $or: conditions }).sort({ createdAt: -1 }).lean();
+};

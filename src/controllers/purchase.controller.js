@@ -42,11 +42,16 @@ export const getPurchases = expressAsyncHandler(async (req, res) => {
   const purchases = await purchaseService.queryPurchases(filters, options);
   return new ApiResponse(200, purchases, 'Purchases fetched successfully').send(res);
 });
+
 export const addPayment = expressAsyncHandler(async (req, res) => {
   const { purchaseId } = req.params;
-  const purchase = await purchaseService.addPaymentToPurchase(purchaseId, req.body);
+  const purchase = await purchaseService.addPaymentToPurchase(purchaseId, {
+    ...req.body,
+    userId: req.user._id,
+  });
   return new ApiResponse(200, purchase, 'Payment added successfully').send(res);
 });
+
 export const removePaymentFromPurchase = expressAsyncHandler(async (req, res) => {
   const { paymentId } = req.params;
   const payment = await deleteVendorPayment(paymentId);
@@ -61,6 +66,31 @@ export const removePaymentFromPurchase = expressAsyncHandler(async (req, res) =>
 
   const updatedPurchase = await purchaseService.modifyDueAmount(payment.purchase, amountPaid, amountDue);
   return new ApiResponse(200, updatedPurchase, 'Payment removed successfully').send(res);
+});
+
+export const reversePurchasePayment = expressAsyncHandler(async (req, res) => {
+  const { paymentId } = req.params;
+  const reason = String(req.body?.reason || '').trim();
+
+  if (reason.length < 3) {
+    throw new ApiError(400, 'Reason is required (minimum 3 characters).', [
+      { source: 'body', field: 'reason', message: 'Reason is required (minimum 3 characters)' },
+    ]);
+  }
+
+  if (reason.length > 200) {
+    throw new ApiError(400, 'Reason cannot exceed 200 characters.', [
+      { source: 'body', field: 'reason', message: 'Reason cannot exceed 200 characters' },
+    ]);
+  }
+
+  const result = await purchaseService.reversePaymentOnPurchase(paymentId, {
+    store: req.user.store,
+    reason,
+    user: req.user,
+  });
+
+  return new ApiResponse(200, result, 'Payment reversed successfully').send(res);
 });
 
 // export const deletePurchase = expressAsyncHandler(async (req, res) => {
@@ -124,9 +154,6 @@ export const changePurchaseStatus = expressAsyncHandler(async (req, res) => {
   const invoice = await purchaseService.changePurchaseInvoiceStatus(id, status);
   if (!invoice) {
     throw new ApiError(404, 'Invoice not found!', [{ source: 'params', field: 'id', message: 'Invoice not found' }]);
-  }
-  if (status === 'cancelled') {
-    await cancelAllTransactionsForInvoice(invoice._id);
   }
 
   if (status === 'cancelled') {

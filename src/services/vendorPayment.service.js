@@ -1,4 +1,5 @@
 import { VendorPayment } from '../models/vendorPayment.model.js';
+import { ApiError } from '../utils/responseHandler.js';
 
 export const createVendorPayment = async (paymentData, session = null) => {
   const payment = new VendorPayment(paymentData);
@@ -45,28 +46,54 @@ export const deleteVendorPayment = async (paymentId) => {
   return await VendorPayment.findByIdAndDelete(paymentId).populate('purchase', 'totalAmount amountPaid amountDue');
 };
 
-export const cancelAllPaymentsForPurchase = async (purchaseId) => {
-  return await VendorPayment.updateMany({ purchase: purchaseId }, { $set: { status: 'cancelled' } });
-};
-
-export const updateVendorPayment = async (data, session = null) => {
-  const { store, purchase, amount, paymentMethod, note } = data;
-
-  // Cancel all existing payments for this purchase
-  await VendorPayment.updateMany(
-    { purchase, status: { $ne: 'cancelled' } },
-    { $set: { status: 'cancelled' } },
+// Purchase cancel hole sob active payment cancel hobe (already reversed gulor reason overwrite hobe na)
+export const cancelAllPaymentsForPurchase = async (purchaseId, session = null, reason = 'Purchase cancelled') => {
+  return await VendorPayment.updateMany(
+    { purchase: purchaseId, status: { $ne: 'cancelled' } },
+    { $set: { status: 'cancelled', cancelReason: reason, cancelledAt: new Date() } },
     session ? { session } : undefined
   );
+};
 
-  // Only create new payment if amount > 0
-  if (amount > 0) {
+/**
+ * Purchase edit korar somoy call hoy.
+ * - Purono payment DELETE/CANCEL kora hobe na (history thakbe)
+ * - Shudhu extra paid amount (delta) er notun payment banabe
+ * - Paid amount komano jabe na, komate hole "Reverse Payment" (reason soho) use korte hobe
+ */
+export const updateVendorPayment = async (data, session = null) => {
+  const { store, purchase, amount, paymentMethod, note, userId } = data;
+  const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
+
+  // Ekhon porjonto active (completed) payment er total
+  const activePayments = await VendorPayment.find({ purchase, status: 'completed' })
+    .select('amount')
+    .session(session)
+    .lean();
+
+  const existingPaid = round2(activePayments.reduce((sum, p) => sum + Number(p.amount || 0), 0));
+  const requestedPaid = round2(amount || 0);
+
+  if (requestedPaid < existingPaid) {
+    throw new ApiError(400, 'Paid amount cannot be reduced while editing a purchase.', [
+      {
+        source: 'body',
+        field: 'amountPaid',
+        message: `₹${existingPaid} already paid. To correct a payment, use "Reverse Payment" in All Transactions.`,
+      },
+    ]);
+  }
+
+  const extraPayment = round2(requestedPaid - existingPaid);
+
+  if (extraPayment > 0) {
     const payment = new VendorPayment({
       store,
       purchase,
-      amount,
+      userId,
+      amount: extraPayment,
       paymentMethod,
-      note: note || '',
+      note: note || 'Payment added while editing purchase',
       status: 'completed',
       paymentDate: new Date(),
     });

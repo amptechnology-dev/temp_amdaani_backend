@@ -3,7 +3,13 @@ import { Purchase } from '../models/purchase.model.js';
 import { findOrCreateVendor } from '../services/vendor.service.js';
 import { handleDuplicateKeyError } from '../utils/dbErrorHandler.js';
 import { updateStockAfterPurchase } from '../services/product.service.js';
-import { createVendorPayment, getVendorPaymentsByPurchase, updateVendorPayment } from './vendorPayment.service.js';
+import {
+  createVendorPayment,
+  getVendorPaymentsByPurchase,
+  updateVendorPayment,
+  cancelAllPaymentsForPurchase,
+} from './vendorPayment.service.js';
+import { VendorPayment } from '../models/vendorPayment.model.js';
 import { ApiError } from '../utils/responseHandler.js';
 import { StockTransaction } from '../models/stockTransaction.model.js';
 import { adjustProductStock, forRemoveadjustProductStock } from '../services/product.service.js';
@@ -82,6 +88,7 @@ export const createPurchase = async (data) => {
       await createVendorPayment(
         {
           store: purchase.store,
+          userId: purchase.userId,
           purchase: purchase._id,
           amount: purchase.amountPaid,
           paymentMethod: purchase.paymentMethod,
@@ -211,6 +218,7 @@ export const updatePurchase = async (purchaseId, data) => {
       await updateVendorPayment(
         {
           store: existingPurchase.store,
+          userId: data.userId,
           purchase: existingPurchase._id,
           amount: existingPurchase.amountPaid,
           paymentMethod: existingPurchase.paymentMethod,
@@ -393,6 +401,101 @@ export const modifyDueAmount = async (purchaseId, amountPaid, amountDue) => {
   return Purchase.findByIdAndUpdate(purchaseId, { amountPaid, amountDue, paymentStatus }, { new: true });
 };
 
+export const reversePaymentOnPurchase = async (paymentId, { store, reason, user }) => {
+  if (!mongoose.Types.ObjectId.isValid(paymentId)) {
+    throw new ApiError(400, 'Invalid payment id!');
+  }
+
+  const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
+
+  const session = await mongoose.startSession();
+
+  try {
+    session.startTransaction();
+
+    // 1) Payment find (store scoped)
+    const payment = await VendorPayment.findOne({ _id: paymentId, store }).session(session);
+
+    if (!payment) {
+      throw new ApiError(404, 'Payment not found!', [
+        { source: 'params', field: 'paymentId', message: 'Payment not found' },
+      ]);
+    }
+
+    if (payment.status === 'cancelled') {
+      throw new ApiError(400, 'This payment is already reversed.');
+    }
+
+    const isStaff = user?.role?.name === 'staff';
+    if (isStaff && payment.userId && String(payment.userId) !== String(user._id)) {
+      throw new ApiError(403, 'You can only reverse payments recorded by you.');
+    }
+
+    if (!payment.purchase) {
+      throw new ApiError(400, 'This payment is not linked to any purchase.');
+    }
+
+    // 2) Purchase find
+    const purchase = await Purchase.findOne({ _id: payment.purchase, store }).select('-items').session(session);
+
+    if (!purchase) {
+      throw new ApiError(404, 'Purchase not found!');
+    }
+
+    if (purchase.status === 'cancelled') {
+      throw new ApiError(400, 'Cannot reverse a payment of a cancelled purchase.');
+    }
+
+    // 3) Atomic guard: double click / 2 ta request ek sathe ashle matro ekta e jitbe
+    const reversed = await VendorPayment.findOneAndUpdate(
+      { _id: payment._id, status: { $ne: 'cancelled' } },
+      {
+        $set: {
+          status: 'cancelled',
+          cancelReason: reason,
+          cancelledBy: user._id,
+          cancelledAt: new Date(),
+        },
+      },
+      { new: true, session }
+    );
+
+    if (!reversed) {
+      throw new ApiError(409, 'This payment was already reversed. Please refresh.');
+    }
+
+    // 4) Purchase amounts restore
+    const paymentAmount = Number(payment.amount || 0);
+    const newAmountPaid = Math.max(0, round2((purchase.amountPaid || 0) - paymentAmount));
+    const newAmountDue = Math.max(0, round2((purchase.amountDue || 0) + paymentAmount));
+
+    const newPaymentStatus = newAmountPaid <= 0 ? 'unpaid' : newAmountDue <= 0 ? 'paid' : 'partial';
+
+    const updatedPurchase = await Purchase.findByIdAndUpdate(
+      purchase._id,
+      {
+        $set: {
+          amountPaid: newAmountPaid,
+          amountDue: newAmountDue,
+          paymentStatus: newPaymentStatus,
+        },
+      },
+      { new: true, session }
+    ).select('-items');
+
+    await session.commitTransaction();
+
+    return { purchase: updatedPurchase, payment: reversed };
+  } catch (error) {
+    if (session.inTransaction()) {
+      await session.abortTransaction();
+    }
+    throw error;
+  } finally {
+    await session.endSession();
+  }
+};
+
 // export const deletePurchase = async (purchaseId, storeId) => {
 //   const MAX_RETRIES = 3;
 //   let attempt = 0;
@@ -489,16 +592,7 @@ export const cancelAfterPurchaseStock = async (purchaseId) => {
       await reverseStockAfterPurchaseDelete(existingPurchase, session); // ✅ fixed name
 
       // Step 2: Reverse vendor payment ledger
-      await updateVendorPayment(
-        {
-          store: existingPurchase.store,
-          purchase: existingPurchase._id,
-          amount: 0,
-          paymentMethod: existingPurchase.paymentMethod,
-          note: 'Purchase deleted',
-        },
-        session
-      );
+      await cancelAllPaymentsForPurchase(existingPurchase._id, session, 'Purchase cancelled');
 
       await session.commitTransaction(); // ✅ was missing entirely
       await session.endSession();

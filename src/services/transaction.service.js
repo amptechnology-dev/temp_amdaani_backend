@@ -1,3 +1,4 @@
+import mongoose from 'mongoose';
 import { Transaction } from '../models/transaction.model.js';
 
 export const createTransaction = async (transactionData, session = null) => {
@@ -60,4 +61,33 @@ export const getTransactionsByInvoiceID = async (invoiceId, linkedIds = []) => {
   }
 
   return Transaction.find({ $or: conditions }).sort({ createdAt: -1 }).lean();
+};
+
+/**
+ * Ekta invoice er payment gulo initial / due e bhag kore.
+ * - initial = isInitial === true, ba (flag nai && prothom transaction) [purono data]
+ * - due     = baki gulo
+ */
+export const splitInvoicePayments = async (invoiceId, session = null) => {
+  const query = Transaction.find({ invoice: invoiceId }).sort({ createdAt: 1, _id: 1 }).lean();
+  if (session) query.session(session);
+  const all = await query;
+
+  const initials = [];
+  const dues = [];
+
+  all.forEach((tx, idx) => {
+    const isInitial = tx.isInitial === true || (tx.isInitial == null && idx === 0);
+    (isInitial ? initials : dues).push(tx);
+  });
+
+  // Ekhon je initial payment active (completed) ache
+  const activeInitial = [...initials].reverse().find((t) => t.status === 'completed') || null;
+
+  // Active due payment gulo (jegulo thakle edit lock hobe)
+  const activeDues = dues.filter((t) => t.status === 'completed' && Number(t.amount) > 0);
+  const dueCollectedAmount =
+    Math.round(activeDues.reduce((sum, t) => sum + Number(t.amount || 0), 0) * 100) / 100;
+
+  return { initials, activeInitial, dues, activeDues, dueCollectedAmount };
 };

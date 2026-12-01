@@ -326,3 +326,30 @@ export const getVendorWisePurchaseReport = expressAsyncHandler(async (req, res) 
 
   return new ApiResponse(200, result, 'Vendor wise purchase report fetched successfully').send(res);
 });
+
+export const getDuePaidVendors = expressAsyncHandler(async (req, res) => {
+  const { page, limit, search } = req.query;
+  const isStaff = req.user?.role?.name === 'staff';
+
+  const data = await purchaseService.getDuePaidVendors({
+    store: req.user.store,
+    page,
+    limit,
+    search,
+    userId: isStaff ? req.user._id : null,
+  });
+
+  return new ApiResponse(200, data, 'Due paid vendors fetched successfully').send(res);
+});
+
+export const getDuePaidVendorDetails = expressAsyncHandler(async (req, res) => {
+  const isStaff = req.user?.role?.name === 'staff';
+
+  const data = await purchaseService.getDuePaidVendorDetails({
+    store: req.user.store,
+    vendorId: req.params.vendorId,
+    userId: isStaff ? req.user._id : null,
+  });
+
+  return new ApiResponse(200, data, 'Due paid details fetched successfully').send(res);
+});

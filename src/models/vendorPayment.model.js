@@ -36,6 +36,7 @@ const vendorPaymentSchema = new mongoose.Schema(
     cancelReason: { type: String, trim: true, maxlength: 200 },
     cancelledBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
     cancelledAt: { type: Date },
+    isInitial: { type: Boolean },
   },
   { timestamps: true }
 );

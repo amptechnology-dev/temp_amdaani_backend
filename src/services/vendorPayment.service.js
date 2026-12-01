@@ -1,6 +1,8 @@
+import mongoose from 'mongoose';
 import { VendorPayment } from '../models/vendorPayment.model.js';
 import { ApiError } from '../utils/responseHandler.js';
-import mongoose from 'mongoose';
+
+const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 
 export const createVendorPayment = async (paymentData, session = null) => {
   const payment = new VendorPayment(paymentData);
@@ -57,46 +59,76 @@ export const cancelAllPaymentsForPurchase = async (purchaseId, session = null, r
 };
 
 /**
- * Purchase edit korar somoy call hoy.
- * - Purono payment DELETE/CANCEL kora hobe na (history thakbe)
- * - Shudhu extra paid amount (delta) er notun payment banabe
- * - Paid amount komano jabe na, komate hole "Reverse Payment" (reason soho) use korte hobe
+ * Ekta purchase er payment gulo initial / due e bhag kore.
+ * - initial = isInitial === true, ba (flag nai && prothom payment) [purono data]
  */
-export const updateVendorPayment = async (data, session = null) => {
-  const { store, purchase, amount, paymentMethod, note, userId } = data;
-  const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
+export const splitPurchasePayments = async (purchaseId, session = null) => {
+  const query = VendorPayment.find({ purchase: purchaseId }).sort({ createdAt: 1, _id: 1 }).lean();
+  if (session) query.session(session);
+  const all = await query;
 
-  // Ekhon porjonto active (completed) payment er total
-  const activePayments = await VendorPayment.find({ purchase, status: 'completed' })
-    .select('amount')
-    .session(session)
-    .lean();
+  const initials = [];
+  const dues = [];
 
-  const existingPaid = round2(activePayments.reduce((sum, p) => sum + Number(p.amount || 0), 0));
-  const requestedPaid = round2(amount || 0);
+  all.forEach((pay, idx) => {
+    const isInitial = pay.isInitial === true || (pay.isInitial == null && idx === 0);
+    (isInitial ? initials : dues).push(pay);
+  });
 
-  if (requestedPaid < existingPaid) {
-    throw new ApiError(400, 'Paid amount cannot be reduced while editing a purchase.', [
+  const activeInitial = [...initials].reverse().find((p) => p.status === 'completed') || null;
+  const activeDues = dues.filter((p) => p.status === 'completed' && Number(p.amount) > 0);
+  const dueCollectedAmount = round2(activeDues.reduce((sum, p) => sum + Number(p.amount || 0), 0));
+
+  return { initials, activeInitial, dues, activeDues, dueCollectedAmount };
+};
+
+// Due payment kora thakle edit block
+export const assertPurchaseEditable = async (purchaseId, session = null) => {
+  const { activeDues, dueCollectedAmount } = await splitPurchasePayments(purchaseId, session);
+
+  if (activeDues.length > 0) {
+    throw new ApiError(400, 'This purchase cannot be edited because a due payment has already been made.', [
       {
-        source: 'body',
-        field: 'amountPaid',
-        message: `₹${existingPaid} already paid. To correct a payment, use "Reverse Payment" in All Transactions.`,
+        source: 'params',
+        field: 'id',
+        message: `₹${dueCollectedAmount} due payment already paid. Cancel those due payments first to edit this purchase.`,
       },
     ]);
   }
+};
 
-  const extraPayment = round2(requestedPaid - existingPaid);
+/**
+ * Purchase edit korar somoy call hoy.
+ * Initial payment IN-PLACE update hoy (500 -> 600 hole oi payment ta 600 hoye jay, 0 hole 0).
+ * (assertPurchaseEditable ager e call kora thake, tai ekhane due payment nai)
+ */
+export const updateVendorPayment = async (data, session = null) => {
+  const { store, purchase, amount, paymentMethod, note, userId } = data;
+  const requestedPaid = round2(amount || 0);
 
-  if (extraPayment > 0) {
+  const { initials, activeInitial } = await splitPurchasePayments(purchase, session);
+
+  if (activeInitial) {
+    const $set = { amount: requestedPaid, isInitial: true };
+    if (paymentMethod) $set.paymentMethod = paymentMethod;
+    if (note !== undefined) $set.note = note || '';
+
+    await VendorPayment.updateOne({ _id: activeInitial._id }, { $set }, session ? { session } : undefined);
+    return;
+  }
+
+  // initial payment cancel/reverse hoye gechilo ba chhilo na
+  if (requestedPaid > 0 || initials.length === 0) {
     const payment = new VendorPayment({
       store,
       purchase,
       userId,
-      amount: extraPayment,
-      paymentMethod,
-      note: note || 'Payment added while editing purchase',
+      amount: requestedPaid,
+      paymentMethod: paymentMethod || undefined,
+      note: note || '',
       status: 'completed',
       paymentDate: new Date(),
+      isInitial: true,
     });
     await payment.save(session ? { session } : undefined);
   }

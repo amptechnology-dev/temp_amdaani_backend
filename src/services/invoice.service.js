@@ -4,7 +4,7 @@ import { findOrCreateCustomer } from '../services/customer.service.js';
 import { ApiError } from '../utils/responseHandler.js';
 import mongoose from 'mongoose';
 import { handleDuplicateKeyError } from '../utils/dbErrorHandler.js';
-import { createTransaction, getTransactionsByInvoice } from './transaction.service.js';
+import { createTransaction, getTransactionsByInvoice, splitInvoicePayments } from './transaction.service.js';
 import {
   updateStockAfterSale,
   reverseStockAfterSale,
@@ -158,6 +158,7 @@ export const createInvoice = async (data) => {
         amount: invoice.amountPaid,
         paymentMethod: invoice.paymentMethod,
         note: invoice.paymentNote,
+        isInitial: true,
       },
       session
     );
@@ -196,6 +197,22 @@ export const updateInvoice = async (invoiceId, data, user = null) => {
 
     const invoice = await Invoice.findById(invoiceId).session(session);
     if (!invoice) throw new ApiError(404, 'Invoice not found');
+
+    // --- Guard: due payment receive hoye gele edit kora jabe na ---
+    const { initials, activeInitial, activeDues, dueCollectedAmount } = await splitInvoicePayments(
+      invoice._id,
+      session
+    );
+
+    if (activeDues.length > 0) {
+      throw new ApiError(400, 'This invoice cannot be edited because a due payment has already been received.', [
+        {
+          source: 'params',
+          field: 'id',
+          message: `₹${dueCollectedAmount} due payment already received. Cancel those due payments first to edit this invoice.`,
+        },
+      ]);
+    }
 
     // --- Step 1: Build invoice items (with resolved productIds) ---
     const invoiceItems = [];
@@ -250,30 +267,22 @@ export const updateInvoice = async (invoiceId, data, user = null) => {
     // --- Step 3: Reverse old stock ---
     await reverseStockAfterSale(invoice, session);
 
-    // --- Step 4: Existing active payments er total (transaction DELETE kora hobe na) ---
-    const paidAgg = await Transaction.aggregate([
-      { $match: { invoice: invoice._id, status: 'completed' } },
-      { $group: { _id: null, total: { $sum: '$amount' } } },
-    ]).session(session);
-
-    const existingPaid = round2(paidAgg[0]?.total || 0);
-
-    // Form theke notun amountPaid ashle seta, na hole existing paid e thakbe
+    // --- Step 4: Paid / due / status (server e abar hishab) ---
+    const grandTotal = round2(data.grandTotal ?? invoice.grandTotal ?? 0);
     const requestedPaid =
-      data.amountPaid !== undefined && data.amountPaid !== null ? round2(data.amountPaid) : existingPaid;
+      data.amountPaid !== undefined && data.amountPaid !== null
+        ? round2(data.amountPaid)
+        : round2(invoice.amountPaid || 0);
 
-    // Edit diye payment komano jabe na, Reverse Payment use korte hobe
-    if (requestedPaid < existingPaid) {
-      throw new ApiError(400, 'Paid amount cannot be reduced while editing an invoice.', [
-        {
-          source: 'body',
-          field: 'amountPaid',
-          message: `₹${existingPaid} already received. To correct a payment, use "Reverse Payment" in All Transactions.`,
-        },
-      ]);
+    if (requestedPaid < 0) {
+      throw new ApiError(400, 'Paid amount cannot be negative.');
+    }
+    if (requestedPaid > grandTotal + 0.01) {
+      throw new ApiError(400, 'Paid amount cannot exceed the grand total.');
     }
 
-    const extraPayment = round2(requestedPaid - existingPaid);
+    const amountDue = round2(Math.max(grandTotal - requestedPaid, 0));
+    const paymentStatus = requestedPaid <= 0 ? 'unpaid' : amountDue <= 0 ? 'paid' : 'partial';
 
     // --- Step 5: Update invoice fields ---
     invoice.set({
@@ -281,20 +290,30 @@ export const updateInvoice = async (invoiceId, data, user = null) => {
       items: invoiceItems,
       customer: customerId,
       amountPaid: requestedPaid,
+      amountDue,
+      paymentStatus,
       edited: true,
     });
     await invoice.save({ session });
 
-    // --- Step 6: Shudhu extra payment hole notun transaction (delta) ---
-    if (extraPayment > 0) {
+    // --- Step 6: Initial payment transaction IN-PLACE update (notun transaction na) ---
+    if (activeInitial) {
+      const $set = { amount: requestedPaid, isInitial: true };
+      if (data.paymentMethod) $set.paymentMethod = data.paymentMethod;
+      if (data.paymentNote !== undefined) $set.note = data.paymentNote || '';
+
+      await Transaction.updateOne({ _id: activeInitial._id }, { $set }, { session });
+    } else if (requestedPaid > 0 || initials.length === 0) {
+      // initial payment cancel/reverse hoye gechilo ba kono din chilo na
       await createTransaction(
         {
           store: invoice.store,
           userId: user?._id || invoice.userId,
           invoice: invoice._id,
-          amount: extraPayment,
+          amount: requestedPaid,
           paymentMethod: data.paymentMethod || invoice.paymentMethod,
-          note: data.paymentNote || invoice.paymentNote || 'Payment added while editing invoice',
+          note: data.paymentNote || invoice.paymentNote,
+          isInitial: true,
         },
         session
       );
@@ -338,13 +357,14 @@ export const getInvoiceById = async (id) => {
         pipeline: [
           {
             $project: {
-              amount: 1,
-              paymentMethod: 1,
-              note: 1,
-              type: 1,
-              status: 1,
-              cancelReason: 1,
-              createdAt: 1,
+              name: 1,
+              mobile: 1,
+              address: 1,
+              gstNumber: 1,
+              city: 1,
+              state: 1,
+              country: 1,
+              postalCode: 1,
             },
           },
         ],
@@ -391,6 +411,10 @@ export const getInvoiceById = async (id) => {
               paymentMethod: 1,
               note: 1,
               type: 1,
+              status: 1,
+              cancelReason: 1,
+              cancelledAt: 1,
+              isInitial: 1,
               createdAt: 1,
             },
           },
@@ -450,7 +474,17 @@ export const getInvoiceById = async (id) => {
     },
   ]);
 
-  return result[0] || null;
+  const invoice = result[0];
+  if (!invoice) return null;
+
+  // Edit lock info (frontend eta dekhe edit form khulbe kina thik kore)
+  const { activeDues, dueCollectedAmount } = await splitInvoicePayments(invoice._id);
+
+  return {
+    ...invoice,
+    isEditLocked: activeDues.length > 0,
+    dueCollectedAmount,
+  };
 };
 
 export const queryInvoices = async (filter = {}, options = {}) => {
@@ -1989,25 +2023,31 @@ export const addPaymentToInvoice = async (invoiceId, paymentData) => {
 
     // Update invoice payment status
     const invoice = await Invoice.findById(invoiceId).select('-items').session(session);
+    if (!invoice) {
+      throw new ApiError(404, 'Invoice not found!');
+    }
     if (invoice.paymentStatus === 'paid') {
       throw new ApiError(400, 'Invalid payment!', [
         { source: 'body', field: 'payment', message: 'Invoice already paid' },
       ]);
     }
-    const transaction = await createTransaction(
-      {
-        store: invoice.store,
-        invoice: invoiceId,
-        ...paymentData,
-      },
-      session
-    );
 
     if (invoice.amountPaid + paymentData.amount > Math.round(invoice.grandTotal)) {
       throw new ApiError(400, 'Invalid payment amount!', [
         { source: 'body', field: 'amount', message: 'Payment amount exceeds invoice grand total' },
       ]);
     }
+
+    const transaction = await createTransaction(
+      {
+        store: invoice.store,
+        invoice: invoiceId,
+        ...paymentData,
+        isInitial: false, // ← due payment
+      },
+      session
+    );
+
     invoice.amountPaid += paymentData.amount;
     invoice.amountDue -= paymentData.amount;
 
@@ -2021,7 +2061,9 @@ export const addPaymentToInvoice = async (invoiceId, paymentData) => {
     await session.commitTransaction();
     return { updatedInvoice, transaction };
   } catch (error) {
-    await session.abortTransaction();
+    if (session.inTransaction()) {
+      await session.abortTransaction();
+    }
     throw error;
   } finally {
     await session.endSession();
@@ -2249,7 +2291,13 @@ export const getDueCollectionReport = async ({ store, startDate, endDate, userId
     {
       $addFields: {
         isInitialPayment: {
-          $eq: [{ $arrayElemAt: ['$firstTx._id', 0] }, '$_id'],
+          $cond: [
+            { $eq: ['$isInitial', true] },
+            true,
+            {
+              $cond: [{ $eq: ['$isInitial', false] }, false, { $eq: [{ $arrayElemAt: ['$firstTx._id', 0] }, '$_id'] }],
+            },
+          ],
         },
       },
     },
@@ -2419,3 +2467,201 @@ export const reversePaymentOnInvoice = async (paymentId, { store, reason, user }
     await session.endSession();
   }
 };
+
+const escapeRegex = (str = '') => String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// Due received transaction gulor common pipeline (initial payment bad)
+const dueReceivedStages = (storeId, { customerId = null, userId = null } = {}) => [
+  {
+    $match: {
+      store: storeId,
+      amount: { $gt: 0 },
+      ...(userId ? { userId } : {}),
+    },
+  },
+  {
+    $lookup: {
+      from: 'invoices',
+      localField: 'invoice',
+      foreignField: '_id',
+      as: 'inv',
+      pipeline: [
+        {
+          $project: {
+            customer: 1,
+            customerName: 1,
+            customerMobile: 1,
+            invoiceNumber: 1,
+            grandTotal: 1,
+            status: 1,
+          },
+        },
+      ],
+    },
+  },
+  { $unwind: '$inv' },
+  {
+    $match: {
+      'inv.status': { $ne: 'cancelled' },
+      'inv.customer': customerId || { $ne: null },
+    },
+  },
+  {
+    $lookup: {
+      from: 'transactions',
+      let: { invId: '$inv._id' },
+      pipeline: [
+        { $match: { $expr: { $eq: ['$invoice', '$$invId'] } } },
+        { $sort: { createdAt: 1, _id: 1 } },
+        { $limit: 1 },
+        { $project: { _id: 1 } },
+      ],
+      as: 'firstTx',
+    },
+  },
+  {
+    $addFields: {
+      isInitialPayment: {
+        $cond: [
+          { $eq: ['$isInitial', true] },
+          true,
+          {
+            $cond: [
+              { $eq: ['$isInitial', false] },
+              false,
+              { $eq: [{ $arrayElemAt: ['$firstTx._id', 0] }, '$_id'] },
+            ],
+          },
+        ],
+      },
+    },
+  },
+  { $match: { isInitialPayment: false } },
+];
+
+/**
+ * Due Received: je customer der theke due collect hoyeche tader list.
+ */
+export const getDueReceivedCustomers = async ({ store, page = 1, limit = 10, search = '', userId = null }) => {
+  const storeId = new mongoose.Types.ObjectId(String(store));
+  const p = Math.max(1, Number(page) || 1);
+  const l = Math.min(100, Math.max(1, Number(limit) || 10));
+  const q = String(search || '').trim();
+  const regex = q ? new RegExp(escapeRegex(q), 'i') : null;
+  const staffId = userId ? new mongoose.Types.ObjectId(String(userId)) : null;
+
+  const [result] = await Transaction.aggregate([
+    ...dueReceivedStages(storeId, { userId: staffId }),
+    {
+      $group: {
+        _id: '$inv.customer',
+        customerName: { $first: '$inv.customerName' },
+        customerMobile: { $first: '$inv.customerMobile' },
+        totalAmount: { $sum: { $cond: [{ $eq: ['$status', 'completed'] }, '$amount', 0] } },
+        paymentCount: { $sum: { $cond: [{ $eq: ['$status', 'completed'] }, 1, 0] } },
+        cancelledCount: { $sum: { $cond: [{ $eq: ['$status', 'cancelled'] }, 1, 0] } },
+        lastPaymentAt: { $max: '$createdAt' },
+      },
+    },
+    {
+      $lookup: {
+        from: 'customers',
+        localField: '_id',
+        foreignField: '_id',
+        as: 'c',
+      },
+    },
+    { $unwind: { path: '$c', preserveNullAndEmptyArrays: true } },
+    {
+      $addFields: {
+        name: { $ifNull: ['$c.name', '$customerName'] },
+        mobile: { $ifNull: ['$c.mobile', '$customerMobile'] },
+        gstNumber: '$c.gstNumber',
+        address: '$c.address',
+        state: '$c.state',
+        country: '$c.country',
+        totalAmount: { $round: ['$totalAmount', 2] },
+      },
+    },
+    { $project: { c: 0, customerName: 0, customerMobile: 0 } },
+    ...(regex ? [{ $match: { $or: [{ name: regex }, { mobile: regex }] } }] : []),
+    { $sort: { lastPaymentAt: -1 } },
+    {
+      $facet: {
+        docs: [{ $skip: (p - 1) * l }, { $limit: l }],
+        meta: [{ $count: 'total' }],
+      },
+    },
+  ]);
+
+  const totalDocs = result?.meta?.[0]?.total || 0;
+
+  return {
+    docs: result?.docs || [],
+    totalDocs,
+    page: p,
+    limit: l,
+    totalPages: Math.max(1, Math.ceil(totalDocs / l)),
+  };
+};
+
+/**
+ * Ekta customer er sob due received transaction (cancelled soho).
+ */
+export const getDueReceivedCustomerDetails = async ({ store, customerId, userId = null }) => {
+  if (!mongoose.Types.ObjectId.isValid(customerId)) {
+    throw new ApiError(400, 'Invalid customer id!');
+  }
+
+  const storeId = new mongoose.Types.ObjectId(String(store));
+  const cId = new mongoose.Types.ObjectId(String(customerId));
+  const staffId = userId ? new mongoose.Types.ObjectId(String(userId)) : null;
+
+  const transactions = await Transaction.aggregate([
+    ...dueReceivedStages(storeId, { customerId: cId, userId: staffId }),
+    { $sort: { createdAt: -1 } },
+    {
+      $project: {
+        amount: 1,
+        paymentMethod: 1,
+        note: 1,
+        status: 1,
+        createdAt: 1,
+        cancelReason: 1,
+        cancelledAt: 1,
+        refId: '$inv._id',
+        refNumber: '$inv.invoiceNumber',
+        refTotal: '$inv.grandTotal',
+        partyName: '$inv.customerName',
+        partyMobile: '$inv.customerMobile',
+      },
+    },
+  ]);
+
+  if (!transactions.length) {
+    throw new ApiError(404, 'No due received found for this customer!');
+  }
+
+  const customerDoc = await mongoose
+    .model('Customer')
+    .findOne({ _id: cId })
+    .select('name mobile address city state gstNumber')
+    .lean();
+
+  const party = customerDoc || {
+    _id: cId,
+    name: transactions[0].partyName,
+    mobile: transactions[0].partyMobile,
+  };
+
+  const completed = transactions.filter((t) => t.status === 'completed');
+  const summary = {
+    totalAmount: Math.round(completed.reduce((s, t) => s + Number(t.amount || 0), 0) * 100) / 100,
+    paymentCount: completed.length,
+    cancelledCount: transactions.filter((t) => t.status === 'cancelled').length,
+  };
+
+  return { party, summary, transactions };
+};
+
+

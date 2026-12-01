@@ -30,5 +30,7 @@ router.delete('/remove-payment/:paymentId', invoiceController.removePaymentFromI
 router.put('/payment/:paymentId/reverse', invoiceController.reversePayment);
 router.get('/customer-wise-report',requireFeature('reports'), invoiceController.getCustomerReport);
 router.get('/due-collection-report',requireFeature('reports'), invoiceController.getDueCollectionReport); 
+router.get('/due-received/customers', invoiceController.getDueReceivedCustomers);
+router.get('/due-received/customers/:customerId', invoiceController.getDueReceivedCustomerDetails);
 
 export default router;

@@ -777,6 +777,33 @@ export const getDueCollectionReport = expressAsyncHandler(async (req, res) => {
   return new ApiResponse(200, report, 'Due collection report fetched successfully').send(res);
 });
 
+export const getDueReceivedCustomers = expressAsyncHandler(async (req, res) => {
+  const { page, limit, search } = req.query;
+  const isStaff = req.user?.role?.name === 'staff';
+
+  const data = await invoiceService.getDueReceivedCustomers({
+    store: req.user.store,
+    page,
+    limit,
+    search,
+    userId: isStaff ? req.user._id : null,
+  });
+
+  return new ApiResponse(200, data, 'Due received customers fetched successfully').send(res);
+});
+
+export const getDueReceivedCustomerDetails = expressAsyncHandler(async (req, res) => {
+  const isStaff = req.user?.role?.name === 'staff';
+
+  const data = await invoiceService.getDueReceivedCustomerDetails({
+    store: req.user.store,
+    customerId: req.params.customerId,
+    userId: isStaff ? req.user._id : null,
+  });
+
+  return new ApiResponse(200, data, 'Due received details fetched successfully').send(res);
+});
+
 export const getTransactionsByInvoice = expressAsyncHandler(async (req, res) => {
   const { invoiceId } = req.params;
 

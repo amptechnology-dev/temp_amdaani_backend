@@ -18,6 +18,8 @@ router.post('/add-payment/:purchaseId', validate(purchaseSchema.addPayment), pur
 router.delete('/remove-payment/:paymentId', purchaseController.removePaymentFromPurchase);
 router.get('/transactions', purchaseController.getAllVendorPaymentsByStore);
 router.get('/transactions/:purchaseId', purchaseController.getTransactionsByPurchase);
+router.get('/due-paid/vendors', purchaseController.getDuePaidVendors);
+router.get('/due-paid/vendors/:vendorId', purchaseController.getDuePaidVendorDetails);
 //router.delete("/:id",)
 //router.delete('/id/:id', purchaseController.deletePurchase);
 

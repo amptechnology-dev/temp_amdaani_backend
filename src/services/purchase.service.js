@@ -8,6 +8,8 @@ import {
   getVendorPaymentsByPurchase,
   updateVendorPayment,
   cancelAllPaymentsForPurchase,
+  splitPurchasePayments,
+  assertPurchaseEditable,
 } from './vendorPayment.service.js';
 import { VendorPayment } from '../models/vendorPayment.model.js';
 import { ApiError } from '../utils/responseHandler.js';
@@ -15,6 +17,8 @@ import { StockTransaction } from '../models/stockTransaction.model.js';
 import { adjustProductStock, forRemoveadjustProductStock } from '../services/product.service.js';
 import { StockTransactionType } from '../config/constants.js';
 import { User } from '../models/user.model.js';
+
+const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 
 export const createPurchase = async (data) => {
   if (!data.items.length) {
@@ -93,6 +97,7 @@ export const createPurchase = async (data) => {
           amount: purchase.amountPaid,
           paymentMethod: purchase.paymentMethod,
           note: purchase.paymentNote,
+          isInitial: true,
         },
         session
       );
@@ -190,6 +195,8 @@ export const updatePurchase = async (purchaseId, data) => {
           { source: 'params', field: 'id', message: 'Purchase not found' },
         ]);
       }
+
+      await assertPurchaseEditable(existingPurchase._id, session);
 
       const purchasePayload = {
         ...data,
@@ -332,7 +339,14 @@ export const getPurchaseById = async (id) => {
   if (!purchase) return null;
 
   const payments = await getVendorPaymentsByPurchase(id);
-  return { ...purchase.toObject(), payments };
+  const { activeDues, dueCollectedAmount } = await splitPurchasePayments(id);
+
+  return {
+    ...purchase.toObject(),
+    payments,
+    isEditLocked: activeDues.length > 0,
+    dueCollectedAmount,
+  };
 };
 
 export const queryPurchases = async (filter = {}, options = {}) => {
@@ -362,20 +376,23 @@ export const addPaymentToPurchase = async (purchaseId, paymentData) => {
         { source: 'params', field: 'purchaseId', message: 'No due amount found!' },
       ]);
     }
-    const payment = await createVendorPayment(
-      {
-        store: purchase.store,
-        purchase: purchaseId,
-        ...paymentData,
-      },
-      session
-    );
 
     if (paymentData.amount > purchase.amountDue) {
       throw new ApiError(400, 'Invalid payment amount!', [
         { source: 'body', field: 'amount', message: 'Payment amount exceeds purchase grand total' },
       ]);
     }
+
+    const payment = await createVendorPayment(
+      {
+        store: purchase.store,
+        purchase: purchaseId,
+        ...paymentData,
+        isInitial: false, // ← due payment
+      },
+      session
+    );
+
     purchase.amountPaid += paymentData.amount;
     purchase.amountDue -= paymentData.amount;
 
@@ -389,7 +406,9 @@ export const addPaymentToPurchase = async (purchaseId, paymentData) => {
     await session.commitTransaction();
     return { updatedPurchase, payment };
   } catch (error) {
-    await session.abortTransaction();
+    if (session.inTransaction()) {
+      await session.abortTransaction();
+    }
     throw error;
   } finally {
     await session.endSession();
@@ -987,4 +1006,198 @@ export const getVendorWisePurchaseReport = async (filters = {}) => {
       },
     },
   ]);
+};
+
+// Due paid payment gulor common pipeline (initial payment bad)
+const duePaidStages = (storeId, { vendorId = null, userId = null } = {}) => [
+  {
+    $match: {
+      store: storeId,
+      amount: { $gt: 0 },
+      ...(userId ? { userId } : {}),
+    },
+  },
+  {
+    $lookup: {
+      from: 'purchases',
+      localField: 'purchase',
+      foreignField: '_id',
+      as: 'pur',
+      pipeline: [
+        {
+          $project: {
+            vendor: 1,
+            vendorName: 1,
+            vendorMobile: 1,
+            invoiceNumber: 1,
+            grandTotal: 1,
+            status: 1,
+          },
+        },
+      ],
+    },
+  },
+  { $unwind: '$pur' },
+  {
+    $match: {
+      'pur.status': { $ne: 'cancelled' },
+      'pur.vendor': vendorId || { $ne: null },
+    },
+  },
+  {
+    $lookup: {
+      from: 'vendorpayments',
+      let: { purId: '$pur._id' },
+      pipeline: [
+        { $match: { $expr: { $eq: ['$purchase', '$$purId'] } } },
+        { $sort: { createdAt: 1, _id: 1 } },
+        { $limit: 1 },
+        { $project: { _id: 1 } },
+      ],
+      as: 'firstPay',
+    },
+  },
+  {
+    $addFields: {
+      isInitialPayment: {
+        $cond: [
+          { $eq: ['$isInitial', true] },
+          true,
+          {
+            $cond: [
+              { $eq: ['$isInitial', false] },
+              false,
+              { $eq: [{ $arrayElemAt: ['$firstPay._id', 0] }, '$_id'] },
+            ],
+          },
+        ],
+      },
+    },
+  },
+  { $match: { isInitialPayment: false } },
+];
+
+/**
+ * Due Paid: je vendor der due payment kora hoyeche tader list.
+ */
+export const getDuePaidVendors = async ({ store, page = 1, limit = 10, search = '', userId = null }) => {
+  const storeId = new mongoose.Types.ObjectId(String(store));
+  const p = Math.max(1, Number(page) || 1);
+  const l = Math.min(100, Math.max(1, Number(limit) || 10));
+  const q = String(search || '').trim();
+  const regex = q ? new RegExp(escapeRegex(q), 'i') : null;
+  const staffId = userId ? new mongoose.Types.ObjectId(String(userId)) : null;
+
+  const [result] = await VendorPayment.aggregate([
+    ...duePaidStages(storeId, { userId: staffId }),
+    {
+      $group: {
+        _id: '$pur.vendor',
+        vendorName: { $first: '$pur.vendorName' },
+        vendorMobile: { $first: '$pur.vendorMobile' },
+        totalAmount: { $sum: { $cond: [{ $eq: ['$status', 'completed'] }, '$amount', 0] } },
+        paymentCount: { $sum: { $cond: [{ $eq: ['$status', 'completed'] }, 1, 0] } },
+        cancelledCount: { $sum: { $cond: [{ $eq: ['$status', 'cancelled'] }, 1, 0] } },
+        lastPaymentAt: { $max: '$createdAt' },
+      },
+    },
+    {
+      $lookup: {
+        from: 'vendors',
+        localField: '_id',
+        foreignField: '_id',
+        as: 'v',
+      },
+    },
+    { $unwind: { path: '$v', preserveNullAndEmptyArrays: true } },
+    {
+      $addFields: {
+        name: { $ifNull: ['$v.name', '$vendorName'] },
+        mobile: { $ifNull: ['$v.mobile', '$vendorMobile'] },
+        gstNumber: '$v.gstNumber',
+        address: '$v.address',
+        state: '$v.state',
+        country: '$v.country',
+        totalAmount: { $round: ['$totalAmount', 2] },
+      },
+    },
+    { $project: { v: 0, vendorName: 0, vendorMobile: 0 } },
+    ...(regex ? [{ $match: { $or: [{ name: regex }, { mobile: regex }] } }] : []),
+    { $sort: { lastPaymentAt: -1 } },
+    {
+      $facet: {
+        docs: [{ $skip: (p - 1) * l }, { $limit: l }],
+        meta: [{ $count: 'total' }],
+      },
+    },
+  ]);
+
+  const totalDocs = result?.meta?.[0]?.total || 0;
+
+  return {
+    docs: result?.docs || [],
+    totalDocs,
+    page: p,
+    limit: l,
+    totalPages: Math.max(1, Math.ceil(totalDocs / l)),
+  };
+};
+
+/**
+ * Ekta vendor er sob due paid payment (cancelled soho).
+ */
+export const getDuePaidVendorDetails = async ({ store, vendorId, userId = null }) => {
+  if (!mongoose.Types.ObjectId.isValid(vendorId)) {
+    throw new ApiError(400, 'Invalid vendor id!');
+  }
+
+  const storeId = new mongoose.Types.ObjectId(String(store));
+  const vId = new mongoose.Types.ObjectId(String(vendorId));
+  const staffId = userId ? new mongoose.Types.ObjectId(String(userId)) : null;
+
+  const transactions = await VendorPayment.aggregate([
+    ...duePaidStages(storeId, { vendorId: vId, userId: staffId }),
+    { $sort: { createdAt: -1 } },
+    {
+      $project: {
+        amount: 1,
+        paymentMethod: 1,
+        note: 1,
+        status: 1,
+        createdAt: 1,
+        cancelReason: 1,
+        cancelledAt: 1,
+        refId: '$pur._id',
+        refNumber: '$pur.invoiceNumber',
+        refTotal: '$pur.grandTotal',
+        partyName: '$pur.vendorName',
+        partyMobile: '$pur.vendorMobile',
+      },
+    },
+  ]);
+
+  if (!transactions.length) {
+    throw new ApiError(404, 'No due paid found for this vendor!');
+  }
+
+  const vendorDoc = await mongoose
+    .model('Vendor')
+    .findOne({ _id: vId })
+    .select('name mobile address city state gstNumber')
+    .lean();
+
+  const party = vendorDoc || {
+    _id: vId,
+    name: transactions[0].partyName,
+    mobile: transactions[0].partyMobile,
+  };
+
+  const completed = transactions.filter((t) => t.status === 'completed');
+  const summary = {
+    totalAmount: round2(completed.reduce((s, t) => s + Number(t.amount || 0), 0)),
+    paymentCount: completed.length,
+    cancelledCount: transactions.filter((t) => t.status === 'cancelled').length,
+  };
+
+  return { party, summary, transactions };
 };

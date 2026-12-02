@@ -1009,12 +1009,13 @@ export const getVendorWisePurchaseReport = async (filters = {}) => {
 };
 
 // Due paid payment gulor common pipeline (initial payment bad)
-const duePaidStages = (storeId, { vendorId = null, userId = null } = {}) => [
+const duePaidStages = (storeId, { vendorId = null, userId = null, startDate = null, endDate = null } = {}) => [
   {
     $match: {
       store: storeId,
       amount: { $gt: 0 },
       ...(userId ? { userId } : {}),
+      ...(startDate && endDate ? { createdAt: { $gte: startDate, $lte: endDate } } : {}),
     },
   },
   {
@@ -1064,11 +1065,7 @@ const duePaidStages = (storeId, { vendorId = null, userId = null } = {}) => [
           { $eq: ['$isInitial', true] },
           true,
           {
-            $cond: [
-              { $eq: ['$isInitial', false] },
-              false,
-              { $eq: [{ $arrayElemAt: ['$firstPay._id', 0] }, '$_id'] },
-            ],
+            $cond: [{ $eq: ['$isInitial', false] }, false, { $eq: [{ $arrayElemAt: ['$firstPay._id', 0] }, '$_id'] }],
           },
         ],
       },
@@ -1077,16 +1074,26 @@ const duePaidStages = (storeId, { vendorId = null, userId = null } = {}) => [
   { $match: { isInitialPayment: false } },
 ];
 
-export const getDuePaidVendors = async ({ store, page = 1, limit = 10, search = '', userId = null }) => {
+export const getDuePaidVendors = async ({
+  store,
+  page = 1,
+  limit = 10,
+  search = '',
+  userId = null,
+  startDate = null,
+  endDate = null,
+}) => {
   const storeId = new mongoose.Types.ObjectId(String(store));
   const p = Math.max(1, Number(page) || 1);
   const l = Math.min(100, Math.max(1, Number(limit) || 10));
-  const q = String(search || '').trim().slice(0, 50);
+  const q = String(search || '')
+    .trim()
+    .slice(0, 50);
   const regex = q ? new RegExp(escapeRegex(q), 'i') : null;
   const staffId = userId ? new mongoose.Types.ObjectId(String(userId)) : null;
 
   const [result] = await VendorPayment.aggregate([
-    ...duePaidStages(storeId, { userId: staffId }),
+    ...duePaidStages(storeId, { userId: staffId, startDate, endDate }),
     {
       $group: {
         _id: '$pur.vendor',
@@ -1120,9 +1127,7 @@ export const getDuePaidVendors = async ({ store, page = 1, limit = 10, search = 
       },
     },
     { $project: { v: 0, vendorName: 0, vendorMobile: 0 } },
-    ...(regex
-      ? [{ $match: { $or: [{ name: regex }, { mobile: regex }, { invoiceNumbers: regex }] } }]
-      : []),
+    ...(regex ? [{ $match: { $or: [{ name: regex }, { mobile: regex }, { invoiceNumbers: regex }] } }] : []),
     { $project: { invoiceNumbers: 0 } },
     { $sort: { lastPaymentAt: -1 } },
     {

@@ -2471,12 +2471,16 @@ export const reversePaymentOnInvoice = async (paymentId, { store, reason, user }
 const escapeRegex = (str = '') => String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 // Due received transaction gulor common pipeline (initial payment bad)
-const dueReceivedStages = (storeId, { customerId = null, userId = null } = {}) => [
+const dueReceivedStages = (
+  storeId,
+  { customerId = null, userId = null, startDate = null, endDate = null } = {}
+) => [
   {
     $match: {
       store: storeId,
       amount: { $gt: 0 },
       ...(userId ? { userId } : {}),
+      ...(startDate && endDate ? { createdAt: { $gte: startDate, $lte: endDate } } : {}),
     },
   },
   {
@@ -2526,11 +2530,7 @@ const dueReceivedStages = (storeId, { customerId = null, userId = null } = {}) =
           { $eq: ['$isInitial', true] },
           true,
           {
-            $cond: [
-              { $eq: ['$isInitial', false] },
-              false,
-              { $eq: [{ $arrayElemAt: ['$firstTx._id', 0] }, '$_id'] },
-            ],
+            $cond: [{ $eq: ['$isInitial', false] }, false, { $eq: [{ $arrayElemAt: ['$firstTx._id', 0] }, '$_id'] }],
           },
         ],
       },
@@ -2542,16 +2542,26 @@ const dueReceivedStages = (storeId, { customerId = null, userId = null } = {}) =
 /**
  * Due Received: je customer der theke due collect hoyeche tader list.
  */
-export const getDueReceivedCustomers = async ({ store, page = 1, limit = 10, search = '', userId = null }) => {
+export const getDueReceivedCustomers = async ({
+  store,
+  page = 1,
+  limit = 10,
+  search = '',
+  userId = null,
+  startDate = null,
+  endDate = null,
+}) => {
   const storeId = new mongoose.Types.ObjectId(String(store));
   const p = Math.max(1, Number(page) || 1);
   const l = Math.min(100, Math.max(1, Number(limit) || 10));
-  const q = String(search || '').trim().slice(0, 50);
+  const q = String(search || '')
+    .trim()
+    .slice(0, 50);
   const regex = q ? new RegExp(escapeRegex(q), 'i') : null;
   const staffId = userId ? new mongoose.Types.ObjectId(String(userId)) : null;
 
   const [result] = await Transaction.aggregate([
-    ...dueReceivedStages(storeId, { userId: staffId }),
+    ...dueReceivedStages(storeId, { userId: staffId, startDate, endDate }),
     {
       $group: {
         _id: '$inv.customer',
@@ -2585,9 +2595,7 @@ export const getDueReceivedCustomers = async ({ store, page = 1, limit = 10, sea
       },
     },
     { $project: { c: 0, customerName: 0, customerMobile: 0 } },
-    ...(regex
-      ? [{ $match: { $or: [{ name: regex }, { mobile: regex }, { invoiceNumbers: regex }] } }]
-      : []),
+    ...(regex ? [{ $match: { $or: [{ name: regex }, { mobile: regex }, { invoiceNumbers: regex }] } }] : []),
     { $project: { invoiceNumbers: 0 } },
     { $sort: { lastPaymentAt: -1 } },
     {
@@ -2725,5 +2733,3 @@ export const getCancelledSalesReport = async ({ store, startDate, endDate, userI
     },
   ]);
 };
-
-

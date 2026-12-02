@@ -330,6 +330,7 @@ export const getVendorWisePurchaseReport = expressAsyncHandler(async (req, res) 
 
 export const getDuePaidVendors = expressAsyncHandler(async (req, res) => {
   const { page, limit, search } = req.query;
+  const { startDate, endDate } = parseTimestampRange(req.query);
   const isStaff = req.user?.role?.name === 'staff';
 
   const data = await purchaseService.getDuePaidVendors({
@@ -337,6 +338,8 @@ export const getDuePaidVendors = expressAsyncHandler(async (req, res) => {
     page,
     limit,
     search,
+    startDate,
+    endDate,
     userId: isStaff ? req.user._id : null,
   });
 

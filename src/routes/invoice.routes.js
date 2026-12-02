@@ -32,5 +32,6 @@ router.get('/customer-wise-report',requireFeature('reports'), invoiceController.
 router.get('/due-collection-report',requireFeature('reports'), invoiceController.getDueCollectionReport); 
 router.get('/due-received/customers', invoiceController.getDueReceivedCustomers);
 router.get('/due-received/customers/:customerId', invoiceController.getDueReceivedCustomerDetails);
+router.get('/cancelled-report', requireFeature('reports'), invoiceController.getCancelledSalesReport);
 
 export default router;

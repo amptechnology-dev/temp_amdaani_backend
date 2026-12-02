@@ -2546,7 +2546,7 @@ export const getDueReceivedCustomers = async ({ store, page = 1, limit = 10, sea
   const storeId = new mongoose.Types.ObjectId(String(store));
   const p = Math.max(1, Number(page) || 1);
   const l = Math.min(100, Math.max(1, Number(limit) || 10));
-  const q = String(search || '').trim();
+  const q = String(search || '').trim().slice(0, 50);
   const regex = q ? new RegExp(escapeRegex(q), 'i') : null;
   const staffId = userId ? new mongoose.Types.ObjectId(String(userId)) : null;
 
@@ -2557,6 +2557,7 @@ export const getDueReceivedCustomers = async ({ store, page = 1, limit = 10, sea
         _id: '$inv.customer',
         customerName: { $first: '$inv.customerName' },
         customerMobile: { $first: '$inv.customerMobile' },
+        invoiceNumbers: { $addToSet: '$inv.invoiceNumber' }, // search-er jonno
         totalAmount: { $sum: { $cond: [{ $eq: ['$status', 'completed'] }, '$amount', 0] } },
         paymentCount: { $sum: { $cond: [{ $eq: ['$status', 'completed'] }, 1, 0] } },
         cancelledCount: { $sum: { $cond: [{ $eq: ['$status', 'cancelled'] }, 1, 0] } },
@@ -2584,7 +2585,10 @@ export const getDueReceivedCustomers = async ({ store, page = 1, limit = 10, sea
       },
     },
     { $project: { c: 0, customerName: 0, customerMobile: 0 } },
-    ...(regex ? [{ $match: { $or: [{ name: regex }, { mobile: regex }] } }] : []),
+    ...(regex
+      ? [{ $match: { $or: [{ name: regex }, { mobile: regex }, { invoiceNumbers: regex }] } }]
+      : []),
+    { $project: { invoiceNumbers: 0 } },
     { $sort: { lastPaymentAt: -1 } },
     {
       $facet: {
@@ -2662,6 +2666,64 @@ export const getDueReceivedCustomerDetails = async ({ store, customerId, userId 
   };
 
   return { party, summary, transactions };
+};
+
+/**
+ * Cancelled Sales Report: cancel kora sob invoice, customer + item details soho.
+ * Cancel-er date hishebe updatedAt use kora hoyeche (invoice schema-te cancelledAt nei).
+ */
+export const getCancelledSalesReport = async ({ store, startDate, endDate, userId = null }) => {
+  const match = {
+    store: new mongoose.Types.ObjectId(String(store)),
+    status: 'cancelled',
+  };
+
+  if (userId) match.userId = new mongoose.Types.ObjectId(String(userId));
+  if (startDate && endDate) match.updatedAt = { $gte: startDate, $lte: endDate };
+
+  return Invoice.aggregate([
+    { $match: match },
+    { $sort: { updatedAt: -1 } },
+    {
+      $lookup: {
+        from: 'users',
+        localField: 'userId',
+        foreignField: '_id',
+        as: 'user',
+        pipeline: [{ $project: { name: 1 } }],
+      },
+    },
+    { $unwind: { path: '$user', preserveNullAndEmptyArrays: true } },
+    {
+      $project: {
+        refNumber: '$invoiceNumber',
+        date: '$invoiceDate',
+        cancelledAt: '$updatedAt',
+        partyName: { $ifNull: ['$customerName', 'Cash Customer'] },
+        partyMobile: { $ifNull: ['$customerMobile', ''] },
+        partyGst: { $ifNull: ['$customerGstNumber', ''] },
+        grandTotal: 1,
+        amountPaid: 1,
+        amountDue: 1,
+        paymentStatus: 1,
+        paymentMethod: 1,
+        createdBy: { $ifNull: ['$user.name', '-'] },
+        items: {
+          $map: {
+            input: { $ifNull: ['$items', []] },
+            as: 'it',
+            in: {
+              name: '$$it.name',
+              quantity: '$$it.quantity',
+              rate: '$$it.sellingPrice',
+              gstRate: '$$it.gstRate',
+              total: '$$it.total',
+            },
+          },
+        },
+      },
+    },
+  ]);
 };
 
 

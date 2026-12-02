@@ -12,6 +12,7 @@ import { Role } from '../models/role.model.js';
 import { roles } from '../config/roles.js';
 import {Invoice} from "../models/invoice.model.js";
 import {Purchase} from "../models/purchase.model.js"
+import { parseTimestampRange } from '../utils/dateRange.js';
 
 export const createInvoice = expressAsyncHandler(async (req, res) => {
   req.body.store = req.user.store;
@@ -823,4 +824,18 @@ export const getTransactionsByInvoice = expressAsyncHandler(async (req, res) => 
 
   const transactions = await transactionService.getTransactionsByInvoice(invoiceId, invoice.transactions);
   return new ApiResponse(200, transactions, 'Invoice transactions fetched successfully').send(res);
+});
+
+export const getCancelledSalesReport = expressAsyncHandler(async (req, res) => {
+  const { startDate, endDate } = parseTimestampRange(req.query);
+  const isStaff = req.user?.role?.name === 'staff';
+
+  const report = await invoiceService.getCancelledSalesReport({
+    store: req.user.store,
+    startDate,
+    endDate,
+    userId: isStaff ? req.user._id : null, // staff shudhu nijer invoice dekhbe
+  });
+
+  return new ApiResponse(200, report, 'Cancelled sales report fetched successfully').send(res);
 });

@@ -31,5 +31,6 @@ router.put('/status/:id', validate(purchaseSchema.changePurchaseStatus), purchas
 router.get('/report', purchaseController.getPurchasesReport);
 router.get('/vendor-wise-report', purchaseController.getVendorWisePurchaseReport);
 router.put('/payment/:paymentId/reverse', purchaseController.reversePurchasePayment);
+router.get('/cancelled-report', purchaseController.getCancelledPurchaseReport);
 
 export default router;

@@ -2,6 +2,28 @@ import { Customer } from '../models/customer.model.js';
 import { handleDuplicateKeyError } from '../utils/dbErrorHandler.js';
 import { Invoice } from '../models/invoice.model.js';
 
+const escapeRegex = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// Search term theke $match banay: customer name / mobile / invoiceNumber
+const buildSearchMatch = async (search, storeId) => {
+  const term = typeof search === 'string' ? search.trim().slice(0, 50) : '';
+  if (!term) return null;
+
+  const regex = new RegExp(escapeRegex(term), 'i');
+
+  const invoiceCustomerIds = (
+    await Invoice.distinct('customer', {
+      store: storeId,
+      invoiceNumber: regex,
+      status: 'active',
+    })
+  ).filter(Boolean);
+
+  return {
+    $or: [{ name: regex }, { mobile: regex }, { _id: { $in: invoiceCustomerIds } }],
+  };
+};
+
 export const createCustomer = async (data, session = null) => {
   try {
     const customer = new Customer(data);
@@ -24,17 +46,14 @@ export const getCustomerById = async (id) => {
 };
 
 export const queryCustomer = async (filters = {}, options = {}) => {
-  const { page = 1, limit = 20, sortBy = 'createdAt', order = 'desc' } = options;
+  const { page = 1, limit = 20, sortBy = 'createdAt', order = 'desc', search } = options;
   const sort = { [sortBy]: order === 'desc' ? -1 : 1 };
 
-  const paginationOptions = {
-    page,
-    limit,
-    sort,
-    lean: true,
-  };
+  const searchMatch = await buildSearchMatch(search, filters.store);
+
   const aggregate = Customer.aggregate([
     { $match: filters },
+    ...(searchMatch ? [{ $match: searchMatch }] : []),
     {
       $lookup: {
         from: 'invoices',
@@ -53,9 +72,10 @@ export const queryCustomer = async (filters = {}, options = {}) => {
         },
       },
     },
-    { $project: { invoiceStats: 0 } }, // hide intermediate field
+    { $project: { invoiceStats: 0 } },
   ]);
-  return Customer.aggregatePaginate(aggregate, paginationOptions);
+
+  return Customer.aggregatePaginate(aggregate, { page, limit, sort, lean: true });
 };
 
 export const deleteCustomerById = async (id) => {
@@ -74,11 +94,14 @@ export const findOrCreateCustomer = async (store, data, session = null) => {
 };
 
 export const getCustomersWithDue = async (storeId, options = {}) => {
-  const { page = 1, limit = 20, sortBy = 'totalDue', order = 'desc' } = options;
+  const { page = 1, limit = 20, sortBy = 'totalDue', order = 'desc', search } = options;
   const sort = { [sortBy]: order === 'desc' ? -1 : 1 };
+
+  const searchMatch = await buildSearchMatch(search, storeId);
 
   const aggregate = Customer.aggregate([
     { $match: { store: storeId } },
+    ...(searchMatch ? [{ $match: searchMatch }] : []),
     {
       $lookup: {
         from: 'invoices',

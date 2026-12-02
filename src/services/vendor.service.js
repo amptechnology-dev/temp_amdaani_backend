@@ -3,6 +3,28 @@ import { handleDuplicateKeyError } from '../utils/dbErrorHandler.js';
 import { Purchase } from '../models/purchase.model.js';
 import mongoose from 'mongoose';
 
+const escapeRegex = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// Search term theke $match banay: vendor name / mobile / purchase invoiceNumber
+const buildSearchMatch = async (search, storeId) => {
+  const term = typeof search === 'string' ? search.trim().slice(0, 50) : '';
+  if (!term) return null;
+
+  const regex = new RegExp(escapeRegex(term), 'i');
+
+  const purchaseVendorIds = (
+    await Purchase.distinct('vendor', {
+      store: storeId,
+      invoiceNumber: regex,
+      status: 'active',
+    })
+  ).filter(Boolean);
+
+  return {
+    $or: [{ name: regex }, { mobile: regex }, { _id: { $in: purchaseVendorIds } }],
+  };
+};
+
 export const createVendor = async (data, session = null) => {
   // No try/catch — let errors bubble up naturally
   const vendor = new Vendor(data);
@@ -24,41 +46,17 @@ export const getVendorById = async (id) => {
 };
 
 export const queryVendor = async (filters = {}, options = {}) => {
-  const { page = 1, limit = 20, sortBy = 'createdAt', order = 'desc' } = options;
+  const { page = 1, limit = 20, sortBy = 'createdAt', order = 'desc', search } = options;
   const sort = { [sortBy]: order === 'desc' ? -1 : 1 };
 
-  const paginationOptions = {
-    page,
-    limit,
-    sort,
-    lean: true,
-  };
+  const searchMatch = await buildSearchMatch(search, filters.store);
+
   const aggregate = Vendor.aggregate([
     { $match: filters },
-    /*
-    {
-      $lookup: {
-        from: 'invoices',
-        let: { customerId: '$_id' },
-        pipeline: [
-          { $match: { $expr: { $and: [{ $eq: ['$customer', '$$customerId'] }, { $eq: ['$status', 'active'] }] } } },
-          { $count: 'count' },
-        ],
-        as: 'invoiceStats',
-      },
-    },
-    {
-      $addFields: {
-        totalInvoices: {
-          $ifNull: [{ $arrayElemAt: ['$invoiceStats.count', 0] }, 0],
-        },
-      },
-    },
-    { $project: { invoiceStats: 0 } }, // hide intermediate field
-    */
+    ...(searchMatch ? [{ $match: searchMatch }] : []),
   ]);
 
-  return Vendor.aggregatePaginate(aggregate, paginationOptions);
+  return Vendor.aggregatePaginate(aggregate, { page, limit, sort, lean: true });
 };
 
 export const deleteVendorById = async (id) => {
@@ -128,11 +126,14 @@ export const findOrCreateVendor = async (store, data, session = null) => {
 };
 
 export const getVendorsWithDue = async (storeId, options = {}) => {
-  const { page = 1, limit = 20, sortBy = 'totalDue', order = 'desc' } = options;
+  const { page = 1, limit = 20, sortBy = 'totalDue', order = 'desc', search } = options;
   const sort = { [sortBy]: order === 'desc' ? -1 : 1 };
+
+  const searchMatch = await buildSearchMatch(search, storeId);
 
   const aggregate = Vendor.aggregate([
     { $match: { store: storeId } },
+    ...(searchMatch ? [{ $match: searchMatch }] : []),
     {
       $lookup: {
         from: 'purchases',

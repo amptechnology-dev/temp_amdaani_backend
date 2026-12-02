@@ -15,6 +15,7 @@ import {
 } from '../services/vendorPayment.service.js';
 import mongoose from 'mongoose';
 import { Purchase } from '../models/purchase.model.js';
+import { parseTimestampRange } from '../utils/dateRange.js';
 
 export const createPurchase = expressAsyncHandler(async (req, res) => {
   req.body.store = req.user.store;
@@ -352,4 +353,16 @@ export const getDuePaidVendorDetails = expressAsyncHandler(async (req, res) => {
   });
 
   return new ApiResponse(200, data, 'Due paid details fetched successfully').send(res);
+});
+
+export const getCancelledPurchaseReport = expressAsyncHandler(async (req, res) => {
+  const { startDate, endDate } = parseTimestampRange(req.query);
+
+  const report = await purchaseService.getCancelledPurchaseReport({
+    store: req.user.store,
+    startDate,
+    endDate,
+  });
+
+  return new ApiResponse(200, report, 'Cancelled purchase report fetched successfully').send(res);
 });

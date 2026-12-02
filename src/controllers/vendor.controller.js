@@ -22,7 +22,7 @@ export const getVendorById = expressAsyncHandler(async (req, res) => {
 });
 export const getVendors = expressAsyncHandler(async (req, res) => {
   const filters = pick(req.query, ['isActive']);
-  const options = pick(req.query, ['page', 'limit', 'sortBy', 'order']);
+  const options = pick(req.query, ['page', 'limit', 'sortBy', 'order', 'search']);
   filters.store = req.user.store;
   const vendors = await vendorService.queryVendor(filters, options);
   return new ApiResponse(200, vendors, 'Vendors fetched successfully!').send(res);
@@ -36,7 +36,7 @@ export const deleteVendor = expressAsyncHandler(async (req, res, next) => {
 });
 
 export const getVendorsWithDue = expressAsyncHandler(async (req, res) => {
-  const options = pick(req.query, ['page', 'limit', 'sortBy', 'order']);
+  const options = pick(req.query, ['page', 'limit', 'sortBy', 'order', 'search']);
   const vendors = await vendorService.getVendorsWithDue(req.user.store, options);
   return new ApiResponse(200, vendors, 'Vendors with due payments fetched successfully!').send(res);
 });

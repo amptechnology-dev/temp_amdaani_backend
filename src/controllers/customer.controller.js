@@ -22,7 +22,7 @@ export const getCustomerById = expressAsyncHandler(async (req, res) => {
 });
 export const getCustomers = expressAsyncHandler(async (req, res) => {
   const filters = pick(req.query, ['isActive']);
-  const options = pick(req.query, ['page', 'limit', 'sortBy', 'order']);
+  const options = pick(req.query, ['page', 'limit', 'sortBy', 'order', 'search']);
   filters.store = req.user.store;
   const customers = await customerService.queryCustomer(filters, options);
   return new ApiResponse(200, customers, 'Customers fetched successfully!').send(res);
@@ -35,7 +35,7 @@ export const deleteCustomer = expressAsyncHandler(async (req, res, next) => {
   return new ApiResponse(200, customer, 'Customer deleted successfully!').send(res);
 });
 export const getCustomersWithDue = expressAsyncHandler(async (req, res) => {
-  const options = pick(req.query, ['page', 'limit', 'sortBy', 'order']);
+  const options = pick(req.query, ['page', 'limit', 'sortBy', 'order', 'search']);
   const result = await customerService.getCustomersWithDue(req.user.store, options);
   return new ApiResponse(200, result, 'Customers with due amounts fetched successfully!').send(res);
 });

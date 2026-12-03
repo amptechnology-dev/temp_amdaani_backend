@@ -51,6 +51,12 @@ const storeSchema = new mongoose.Schema(
         enum: ['a4', 'a5', 'thermal'],
         default: 'a4',
       },
+      watermarkText: { type: String, trim: true, maxlength: 40, default: '' },
+      watermarkOrientation: {
+        type: String,
+        enum: ['diagonal', 'horizontal', 'vertical'],
+        default: 'diagonal',
+      },
     },
     currentSubscription: {
       type: mongoose.SchemaTypes.ObjectId,

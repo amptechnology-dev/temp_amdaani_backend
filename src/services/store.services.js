@@ -74,6 +74,17 @@ export const updateStore = async (storeId, data, files, session = null) => {
           { source: 'plan', field: 'purchaseManagement', message: 'FEATURE_LOCKED' },
         ]);
       }
+
+      // ✅ NEW: watermark normalize (trim + max 40 char, invalid orientation hole drop)
+      if (typeof data.settings.watermarkText === 'string') {
+        data.settings.watermarkText = data.settings.watermarkText.trim().slice(0, 40);
+      }
+      if (
+        data.settings.watermarkOrientation !== undefined &&
+        !['diagonal', 'horizontal', 'vertical'].includes(data.settings.watermarkOrientation)
+      ) {
+        delete data.settings.watermarkOrientation;
+      }
     }
 
     // file uploads

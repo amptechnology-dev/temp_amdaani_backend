@@ -133,6 +133,11 @@ export const updateStore = {
         purchaseOrderManagement: yup.boolean(),
         showGstPerUnit: yup.boolean(),
         printMode: yup.string().trim().oneOf(['a4', 'a5', 'thermal'], 'Invalid print mode'),
+        watermarkText: yup.string().trim().max(40, 'Watermark max 40 characters').nullable(),
+        watermarkOrientation: yup
+          .string()
+          .trim()
+          .oneOf(['diagonal', 'horizontal', 'vertical'], 'Invalid watermark orientation'),
       }),
   }),
 };

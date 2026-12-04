@@ -1,6 +1,21 @@
 import yup from 'yup';
 import { isValidObjectId } from 'mongoose';
 
+// "2026-12-09", "2026-12-09T00:00:00.000Z" এমনকি malformed "…T00:00:00:00000Z"-ও নেয়
+const looseDate = (label) =>
+  yup
+    .date()
+    .nullable()
+    .transform((value, original) => {
+      if (original === '' || original === null || original === undefined) return null;
+      if (typeof original === 'string') {
+        const m = original.match(/^(\d{4})-(\d{2})-(\d{2})/);
+        if (m) return new Date(`${m[1]}-${m[2]}-${m[3]}T00:00:00.000Z`);
+      }
+      return value;
+    })
+    .typeError(`Invalid ${label}`);
+
 const invoiceItemSchema = yup.object().shape({
   product: yup
     .string()
@@ -16,6 +31,13 @@ const invoiceItemSchema = yup.object().shape({
   quantity: yup.number().required('Quantity is required').min(1, 'Quantity must be at least 1'),
   discount: yup.number().min(0).default(0),
   total: yup.number().required('Total is required').min(0),
+  batch: yup
+    .string()
+    .test('is-valid-batch-id', 'Invalid Batch ID', (v) => (v ? isValidObjectId(v) : true))
+    .nullable(),
+  batchNo: yup.string().nullable(),
+  mfgDate: looseDate('manufacture date'),
+  expiryDate: looseDate('expiry date'),
 });
 
 export const createInvoice = {

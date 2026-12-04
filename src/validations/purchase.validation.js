@@ -1,6 +1,21 @@
 import yup from 'yup';
 import { isValidObjectId } from 'mongoose';
 
+// "2026-12-09", "2026-12-09T00:00:00.000Z" এমনকি malformed "…T00:00:00:00000Z"-ও নেয়
+const looseDate = (label) =>
+  yup
+    .date()
+    .nullable()
+    .transform((value, original) => {
+      if (original === '' || original === null || original === undefined) return null;
+      if (typeof original === 'string') {
+        const m = original.match(/^(\d{4})-(\d{2})-(\d{2})/);
+        if (m) return new Date(`${m[1]}-${m[2]}-${m[3]}T00:00:00.000Z`);
+      }
+      return value;
+    })
+    .typeError(`Invalid ${label}`);
+
 const purchaseItemSchema = yup.object().shape({
   product: yup
     .string()
@@ -10,7 +25,9 @@ const purchaseItemSchema = yup.object().shape({
   hsn: yup.string().nullable(),
   unit: yup.string().nullable(),
   batchNo: yup.string().nullable(),
-  expiryDate: yup.date().nullable(),
+  expiryDate: looseDate('expiry date'),
+  mfgDate: looseDate('manufacture date'),
+  barcode: yup.string().trim().max(64).nullable(),
   previousQuantity: yup.number().default(0),
   mrp: yup.number().nullable(),
   rate: yup.number().required('Rate is required').min(0),

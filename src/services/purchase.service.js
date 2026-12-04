@@ -17,6 +17,7 @@ import { StockTransaction } from '../models/stockTransaction.model.js';
 import { adjustProductStock, forRemoveadjustProductStock } from '../services/product.service.js';
 import { StockTransactionType } from '../config/constants.js';
 import { User } from '../models/user.model.js';
+import { applyBatchesForPurchase, reverseBatchesForPurchase } from './batch.service.js';
 
 const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 
@@ -88,6 +89,7 @@ export const createPurchase = async (data) => {
       await purchase.save({ session });
 
       await updateStockAfterPurchase(purchase, session);
+      await applyBatchesForPurchase(purchase, session);
       console.log('parches--->', JSON.stringify(purchase));
       await createVendorPayment(
         {
@@ -198,6 +200,8 @@ export const updatePurchase = async (purchaseId, data) => {
 
       await assertPurchaseEditable(existingPurchase._id, session);
 
+      await reverseBatchesForPurchase(existingPurchase, session);
+
       const purchasePayload = {
         ...data,
         vendor: vendorId,
@@ -212,6 +216,8 @@ export const updatePurchase = async (purchaseId, data) => {
       Object.assign(existingPurchase, purchasePayload);
       await existingPurchase.save({ session });
       await updateStockAfterPurchase(data, session);
+
+      await applyBatchesForPurchase(existingPurchase, session);
 
       // Object.assign(existingPurchase, purchasePayload);
       // await existingPurchase.save({ session });
@@ -609,6 +615,7 @@ export const cancelAfterPurchaseStock = async (purchaseId) => {
 
       // Step 1: Reverse stock
       await reverseStockAfterPurchaseDelete(existingPurchase, session); // ✅ fixed name
+      await reverseBatchesForPurchase(existingPurchase, session, { strict: false });
 
       // Step 2: Reverse vendor payment ledger
       await cancelAllPaymentsForPurchase(existingPurchase._id, session, 'Purchase cancelled');

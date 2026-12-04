@@ -119,6 +119,14 @@ export const updateProductSchema = {
       weight: yup.number().typeError('Weight must be a number').min(0, 'Weight cannot be negative'),
       tags: yup.array().of(yup.string().trim().max(50)),
       status: yup.string().oneOf(statusEnum, 'Invalid status'),
+      barcode: yup.string().trim().max(64).nullable(),
+      batchNo: yup.string().trim().max(50).nullable(),
+      mfgDate: yup.date().nullable().typeError('Invalid manufacture date'),
+      expiryDate: yup.date().nullable().typeError('Invalid expiry date'),
+      barcode: yup.string().trim().max(64).nullable(),
+      batchNo: yup.string().trim().max(50).nullable(),
+      mfgDate: yup.date().nullable().typeError('Invalid manufacture date'),
+      expiryDate: yup.date().nullable().typeError('Invalid expiry date'),
     })
     .test('emty-body', 'At least one field must be updated', (v) => v && Object.keys(v).length > 0),
 };

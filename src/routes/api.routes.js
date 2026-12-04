@@ -65,5 +65,7 @@ import chatbotRoutes from './chatbot.route.js';
 router.use('/chatbot', chatbotRoutes);
 import dashboardRoutes from './dashboard.routes.js';
 router.use('/dashboard', dashboardRoutes);
+import batchRoutes from './batch.routes.js';
+router.use('/batch', batchRoutes);
 
 export default router;

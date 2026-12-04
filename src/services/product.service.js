@@ -10,49 +10,40 @@ import mongoose from 'mongoose';
 import { queryInvoices } from '../services/invoice.service.js';
 //import { Invoice } from "../models/invoice.model.js"
 import { ApiError } from '../utils/responseHandler.js';
+import { ProductBatch } from '../models/productBatch.model.js';
+import {
+  assertBarcodesFree,
+  assertValidDates,
+  upsertOpeningBatch,
+  adjustBatchQuantity,
+} from './batch.service.js';
 
 export const createProduct = async (data, session = null) => {
   try {
-    const { openingStock = 0, value = 0, ...productData } = data;
+    const { openingStock = 0, value = 0, barcode, batchNo, mfgDate, expiryDate, ...productData } = data;
 
-    // Find store
     const store = await Store.findById(productData.store).session(session);
-
-    if (!store) {
-      throw new Error('Store not found');
-    }
+    if (!store) throw new Error('Store not found');
 
     const currentFY = store.currentFinancialYear;
+    if (!currentFY) throw new Error('Current financial year not found');
 
-    if (!currentFY) {
-      throw new Error('Current financial year not found');
+    const batchOn = !!store.settings?.batchTracking;
+    const code = String(barcode || '').trim();
+    if (batchOn) {
+      assertValidDates(mfgDate, expiryDate, productData.name);
+      if (code) {
+        await assertBarcodesFree(store._id, [code], null, session);
+        productData.barcodes = [code];
+      }
     }
 
-    // Always create FY stock entry
     productData.financialYearStocks = [
-      {
-        financialYear: currentFY,
-        stock: Number(openingStock) || 0,
-        value: Number(value) || 0,
-      },
+      { financialYear: currentFY, stock: Number(openingStock) || 0, value: Number(value) || 0 },
     ];
-
-    // Set current stock
     productData.currentStock = Number(openingStock) || 0;
 
-    // productData.costPrice = value && openingStock ? Number(value) / Number(openingStock) : 0;
-
-    // Create product
     const product = new Product(productData);
-
-    // console.log('product data', JSON.stringify(product));
-
-    // const stockTransaction = new StockTransaction({
-    //   product: product._id,
-    //   store: product.store,
-    //   data: product.
-    // })
-
     const saveData = await product.save(session ? { session } : undefined);
 
     const safeTotalAmount = Number((Number(value) || 0 * Math.abs(Number(openingStock) || 0)).toFixed(2));
@@ -67,11 +58,29 @@ export const createProduct = async (data, session = null) => {
       rate: Number(value) || 0,
       totalAmount: safeTotalAmount,
     });
-    console.log('product data', JSON.stringify(saveData));
     await stockTransaction.save({ session });
+
+    // ✅ NEW: opening stock goes into its own batch
+    const qty = Number(openingStock) || 0;
+    if (batchOn && qty > 0) {
+      await upsertOpeningBatch(
+        {
+          store: store._id,
+          product: saveData._id,
+          batchNo,
+          mfgDate,
+          expiryDate,
+          quantityDelta: qty,
+          rate: (Number(value) || 0) / qty,
+        },
+        session
+      );
+    }
+
     return saveData;
   } catch (error) {
     handleDuplicateKeyError(error, Product);
+    throw error; // ✅ previously other errors were swallowed here
   }
 };
 
@@ -143,13 +152,9 @@ export const queryProduct = async (filters = {}, options = {}) => {
 
 export const getProductById = async (id) => {
   const product = await Product.findById(id).lean();
-
-  if (!product) {
-    return null;
-  }
+  if (!product) return null;
 
   const store = await Store.findById(product.store).select('currentFinancialYear').lean();
-
   const currentFY = store?.currentFinancialYear;
 
   const financialYearStock = product.financialYearStocks?.find((fy) => fy.financialYear === currentFY) || {
@@ -157,17 +162,18 @@ export const getProductById = async (id) => {
     stock: 0,
     value: 0,
   };
-
   delete product.financialYearStocks;
 
-  return {
-    ...product,
-    financialYearStock,
-  };
+  // ✅ NEW: opening batch details for the edit form
+  const openingBatch = await ProductBatch.findOne({ store: product.store, product: product._id, isOpening: true })
+    .select('batchNo mfgDate expiryDate quantity')
+    .lean();
+
+  return { ...product, financialYearStock, openingBatch };
 };
 
 export const updateProductById = async (id, data, session = null) => {
-  const { openingStock, value, ...updateData } = data;
+  const { openingStock, value, barcode, batchNo, mfgDate, expiryDate, ...updateData } = data;
 
   const product = await Product.findById(id).session(session);
   if (!product) return null;
@@ -178,52 +184,48 @@ export const updateProductById = async (id, data, session = null) => {
   const currentFY = store.currentFinancialYear;
   if (!currentFY) throw new Error('Current financial year not found');
 
-  const fyIndex = product.financialYearStocks.findIndex((fy) => fy.financialYear === currentFY);
+  const batchOn = !!store.settings?.batchTracking;
 
+  const fyIndex = product.financialYearStocks.findIndex((fy) => fy.financialYear === currentFY);
   const previousOpeningStock = fyIndex > -1 ? Number(product.financialYearStocks[fyIndex].stock) || 0 : 0;
   const previousValue = fyIndex > -1 ? Number(product.financialYearStocks[fyIndex].value) || 0 : 0;
 
   const isStockUpdate = openingStock !== undefined || value !== undefined;
-
   const newOpeningStock = openingStock !== undefined ? Number(openingStock) || 0 : previousOpeningStock;
   const newValue = value !== undefined ? Number(value) || 0 : previousValue;
+  const diff = isStockUpdate ? newOpeningStock - previousOpeningStock : 0;
 
   if (isStockUpdate && newOpeningStock === 0 && newValue !== 0) {
     throw new Error('Opening stock quantity cannot be 0 while opening stock value is greater than 0');
   }
 
   try {
-    if (isStockUpdate) {
-      const diff = newOpeningStock - previousOpeningStock;
-      product.currentStock = (Number(product.currentStock) || 0) + diff;
+    // ✅ NEW: primary barcode change (old alias barcodes stay)
+    const code = String(barcode || '').trim();
+    if (batchOn && code && product.barcodes?.[0] !== code) {
+      await assertBarcodesFree(store._id, [code], product._id, session);
+      product.barcodes = [code, ...(product.barcodes || []).slice(1).filter((b) => b !== code)];
+    }
 
+    if (isStockUpdate) {
+      product.currentStock = (Number(product.currentStock) || 0) + diff;
       if (fyIndex > -1) {
         product.financialYearStocks[fyIndex].stock = newOpeningStock;
         product.financialYearStocks[fyIndex].value = newValue;
       } else {
-        product.financialYearStocks.push({
-          financialYear: currentFY,
-          stock: newOpeningStock,
-          value: newValue,
-        });
+        product.financialYearStocks.push({ financialYear: currentFY, stock: newOpeningStock, value: newValue });
       }
     }
 
     Object.assign(product, updateData);
-
     const saved = await product.save({ session });
 
     if (isStockUpdate) {
       await StockTransaction.deleteMany(
-        {
-          product: saved._id,
-          transactionType: StockTransactionType.OPENINGSTOCK,
-        },
+        { product: saved._id, transactionType: StockTransactionType.OPENINGSTOCK },
         { session }
       );
-
       const safeTotalAmount = Number((newValue * Math.abs(newOpeningStock)).toFixed(2));
-
       const stockTransaction = new StockTransaction({
         product: saved._id,
         store: product.store,
@@ -234,8 +236,24 @@ export const updateProductById = async (id, data, session = null) => {
         rate: newValue,
         totalAmount: safeTotalAmount,
       });
-
       await stockTransaction.save({ session });
+    }
+
+    // ✅ NEW: keep the opening batch in sync
+    if (batchOn && (diff !== 0 || batchNo !== undefined || mfgDate !== undefined || expiryDate !== undefined)) {
+      assertValidDates(mfgDate, expiryDate, saved.name);
+      await upsertOpeningBatch(
+        {
+          store: store._id,
+          product: saved._id,
+          batchNo,
+          mfgDate,
+          expiryDate,
+          quantityDelta: diff,
+          rate: newOpeningStock ? newValue / newOpeningStock : 0,
+        },
+        session
+      );
     }
 
     return saved;
@@ -558,6 +576,10 @@ export const adjustProductStock = async (data, session = null) => {
         message: `Insufficient stock for ${product.name}. Available: ${Number(product.currentStock || 0)}, Required: ${Math.abs(qty)}`,
       },
     ]);
+  }
+
+  if (data.adjustBatch && batchId) {
+    await adjustBatchQuantity({ store: product.store, product: productId, batchId, delta: qty }, session);
   }
 
   // ==========================

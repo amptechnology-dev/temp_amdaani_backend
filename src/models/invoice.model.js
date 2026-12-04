@@ -12,6 +12,10 @@ const invoiceItemSchema = new mongoose.Schema({
   isTaxInclusive: { type: Boolean, default: false },
   quantity: { type: Number, required: true },
   discount: { type: Number, default: 0 },
+  batch: { type: mongoose.Schema.Types.ObjectId, ref: 'ProductBatch', default: null },
+  batchNo: { type: String },
+  mfgDate: { type: Date },
+  expiryDate: { type: Date },
   total: { type: Number, required: true },
 });
 

@@ -12,6 +12,8 @@ const purchaseItemSchema = new mongoose.Schema({
   unit: String,
   batchNo: String,
   expiryDate: Date,
+  mfgDate: Date,
+  barcode: String,
   rate: {
     type: Number,
     required: true,

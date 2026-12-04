@@ -72,9 +72,10 @@ export const getAllProductsWithSales = expressAsyncHandler(async (req, res) => {
 });
 
 export const adjustProductStock = expressAsyncHandler(async (req, res) => {
-  const result = await productService.adjustProductStock(req.body);
+  const result = await productService.adjustProductStock({ ...req.body, adjustBatch: true });
   return new ApiResponse(200, result, 'Stock adjusted successfully').send(res);
 });
+
 export const getStockTransactionsByProduct = expressAsyncHandler(async (req, res) => {
   const options = pick(req.query, ['page', 'limit', 'sortBy', 'order']);
   const filters = pick(req.query, ['startDate', 'endDate']);

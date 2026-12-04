@@ -32,6 +32,7 @@ const productSchema = new mongoose.Schema(
     category: { type: mongoose.SchemaTypes.ObjectId, ref: 'Category' },
     brand: String,
     sku: String,
+    barcodes: [{ type: String, trim: true }], // barcodes[0] = primary, others = alias
     hsn: String,
     unit: String,
     costPrice: Number,
@@ -65,6 +66,10 @@ const productSchema = new mongoose.Schema(
 // productSchema.index({ store: 1, category: 1, status: 1 });
 productSchema.index({ store: 1, status: 1 });
 productSchema.index({ store: 1, name: 1 }, { unique: true });
+productSchema.index(
+  { store: 1, barcodes: 1 },
+  { unique: true, partialFilterExpression: { barcodes: { $type: 'string' } } }
+);
 
 productSchema.plugin(mongooseAggregatePaginate);
 

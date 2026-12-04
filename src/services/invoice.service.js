@@ -19,6 +19,7 @@ import { Store } from '../models/store.model.js';
 import { json } from 'express';
 import { Transaction } from '../models/transaction.model.js';
 import { StockTransactionType } from '../config/constants.js';
+import { allocateBatchesForSale, restoreBatchesForSale } from './batch.service.js';
 
 export const createInvoice = async (data) => {
   const { items = [] } = data;
@@ -164,6 +165,7 @@ export const createInvoice = async (data) => {
     );
 
     await createupdateStockAfterSale(invoice, session);
+        await allocateBatchesForSale(invoice, session);
 
     await session.commitTransaction();
 
@@ -266,6 +268,7 @@ export const updateInvoice = async (invoiceId, data, user = null) => {
 
     // --- Step 3: Reverse old stock ---
     await reverseStockAfterSale(invoice, session);
+    await restoreBatchesForSale(invoice, session);
 
     // --- Step 4: Paid / due / status (server e abar hishab) ---
     const grandTotal = round2(data.grandTotal ?? invoice.grandTotal ?? 0);
@@ -328,6 +331,7 @@ export const updateInvoice = async (invoiceId, data, user = null) => {
       },
       session
     );
+    await allocateBatchesForSale(invoice, session);
 
     await session.commitTransaction();
     return invoice;
@@ -2100,6 +2104,7 @@ export const cancelAfterSaleStock = async (invoiceId) => {
 
       // Step 1: Reverse stock
       await reverseStockAfterSale(existingInvoice, session); // ✅ fixed name
+      await restoreBatchesForSale(existingInvoice, session);
 
       // Step 2: Reverse vendor payment ledger
 

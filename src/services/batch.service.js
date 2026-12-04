@@ -1,0 +1,425 @@
+import mongoose from 'mongoose';
+import { ProductBatch } from '../models/productBatch.model.js';
+import { Product } from '../models/product.model.js';
+import { Store } from '../models/store.model.js';
+import { ApiError } from '../utils/responseHandler.js';
+
+const DAY = 86400000;
+export const DEFAULT_BATCH_NO = 'DEFAULT';
+
+const clean = (v) => String(v ?? '').trim();
+const oid = (v) => new mongoose.Types.ObjectId(String(v));
+const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
+const ymd = (d) => new Date(d).toISOString().slice(0, 10);
+const escapeRegex = (s = '') => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+export const startOfToday = () => {
+  const d = new Date();
+  d.setHours(0, 0, 0, 0);
+  return d;
+};
+// expiry date is valid THROUGH that day; expired from the next day
+export const isExpired = (d) => !!d && new Date(d) < startOfToday();
+
+export const isBatchTrackingOn = async (storeId, session = null) => {
+  const s = await Store.findById(storeId).select('settings.batchTracking').session(session).lean();
+  return !!s?.settings?.batchTracking;
+};
+
+export const assertValidDates = (mfgDate, expiryDate, label = 'Item') => {
+  if (mfgDate && expiryDate && new Date(mfgDate) > new Date(expiryDate)) {
+    throw new ApiError(400, 'Invalid dates', [
+      { source: 'body', field: 'expiryDate', message: `${label}: expiry date cannot be before manufacture date` },
+    ]);
+  }
+};
+
+// per-unit purchase cost without GST (for stock value only)
+const netRate = (it) => {
+  const r = Number(it.rate || 0);
+  const g = Number(it.gstRate || 0);
+  return it.isPurchaseTaxInclusive && g > 0 ? r / (1 + g / 100) : r;
+};
+
+/* ───────────────────────── BARCODE ───────────────────────── */
+
+const ean13CheckDigit = (d12) => {
+  let sum = 0;
+  for (let i = 0; i < 12; i++) sum += Number(d12[i]) * (i % 2 === 0 ? 1 : 3);
+  return (10 - (sum % 10)) % 10;
+};
+
+// "200" prefix = in-store / internal use range of EAN-13 (never clashes with real products)
+export const generateUniqueBarcode = async (storeId) => {
+  for (let i = 0; i < 10; i++) {
+    const body = '200' + String(Math.floor(Math.random() * 1e9)).padStart(9, '0');
+    const code = body + ean13CheckDigit(body);
+    if (!(await Product.exists({ store: storeId, barcodes: code }))) return code;
+  }
+  throw new ApiError(500, 'Could not generate a unique barcode, please try again');
+};
+
+export const assertBarcodesFree = async (storeId, codes, excludeProductId = null, session = null) => {
+  for (const code of codes) {
+    const q = { store: storeId, barcodes: code };
+    if (excludeProductId) q._id = { $ne: excludeProductId };
+    const clash = await Product.findOne(q).select('name').session(session).lean();
+    if (clash) {
+      throw new ApiError(409, 'Barcode already in use', [
+        { source: 'body', field: 'barcode', message: `Barcode ${code} is already assigned to "${clash.name}"` },
+      ]);
+    }
+  }
+};
+
+/* ───────────────────────── BATCH QUERIES ───────────────────────── */
+
+const fefoSort = (a, b) => {
+  const ae = a.expiryDate ? +new Date(a.expiryDate) : Infinity;
+  const be = b.expiryDate ? +new Date(b.expiryDate) : Infinity;
+  if (ae !== be) return ae - be; // earliest expiry first, no-expiry last
+  return +new Date(a.createdAt) - +new Date(b.createdAt);
+};
+
+export const getBatchesForProduct = async (storeId, productId, { onlyAvailable = true, include = null } = {}) => {
+  const q = { store: storeId, product: productId };
+  if (onlyAvailable) {
+    q.$or = [{ quantity: { $gt: 0 } }];
+    if (include && mongoose.isValidObjectId(include)) q.$or.push({ _id: include });
+  }
+  const today = startOfToday();
+  const batches = await ProductBatch.find(q).lean();
+  return batches
+    .map((b) => ({
+      ...b,
+      isExpired: !!b.expiryDate && new Date(b.expiryDate) < today,
+      daysLeft: b.expiryDate ? Math.floor((new Date(b.expiryDate) - today) / DAY) : null,
+    }))
+    .sort(fefoSort);
+};
+
+export const getSuggestedBatchForPurchase = async (storeId, productId) => {
+  const batches = await getBatchesForProduct(storeId, productId, { onlyAvailable: false });
+  if (!batches.length) return null;
+
+  const live = batches.filter((b) => !b.isExpired);
+  if (!live.length) return null; // সব expired → blank থাকুক, নতুন batch দিতে হবে
+
+  const withStock = live.find((b) => b.quantity > 0); // batches আগেই FEFO sorted
+  if (withStock) return withStock;
+
+  return [...live].sort((a, b) => +new Date(b.createdAt) - +new Date(a.createdAt))[0];
+};
+
+export const resolveScan = async (storeId, code) => {
+  const c = clean(code);
+  if (!c) throw new ApiError(400, 'Barcode is required');
+  const product = await Product.findOne({ store: storeId, barcodes: c, status: { $ne: 'cancelled' } }).lean();
+  if (!product) return { found: false, code: c };
+  const batches = await getBatchesForProduct(storeId, product._id);
+  return { found: true, product, batches, suggestedBatch: batches.find((b) => !b.isExpired) || null };
+};
+
+/* ───────────────────────── PURCHASE ───────────────────────── */
+
+export const applyBatchesForPurchase = async (purchase, session = null) => {
+  if (!(await isBatchTrackingOn(purchase.store, session))) return;
+
+  for (const item of purchase.items || []) {
+    const qty = Number(item.quantity || 0);
+    if (!item.product || qty <= 0) continue;
+
+    const batchNo = clean(item.batchNo) || DEFAULT_BATCH_NO;
+    const mfgDate = item.mfgDate || null;
+    const expiryDate = item.expiryDate || null;
+    assertValidDates(mfgDate, expiryDate, item.name);
+
+    // barcode typed on the purchase line → becomes an alias of this product
+    const barcode = clean(item.barcode);
+    if (barcode) {
+      await assertBarcodesFree(purchase.store, [barcode], item.product, session);
+      await Product.updateOne(
+        { _id: item.product, store: purchase.store },
+        { $addToSet: { barcodes: barcode } },
+        { session }
+      );
+    }
+
+    const existing = await ProductBatch.findOne({
+      store: purchase.store,
+      product: item.product,
+      batchNo,
+    }).session(session);
+
+    if (!existing) {
+      await ProductBatch.create(
+        [
+          {
+            store: purchase.store,
+            product: item.product,
+            batchNo,
+            mfgDate,
+            expiryDate,
+            quantity: qty,
+            purchaseRate: round2(netRate(item)),
+            mrp: Number(item.mrp || 0),
+          },
+        ],
+        { session }
+      );
+      continue;
+    }
+
+    // same batch no = same lot → expiry must match while it still has stock
+    if (existing.quantity > 0 && expiryDate && existing.expiryDate && ymd(existing.expiryDate) !== ymd(expiryDate)) {
+      throw new ApiError(400, 'Batch expiry mismatch', [
+        {
+          source: 'body',
+          field: 'items',
+          message: `${item.name}: batch ${batchNo} already exists with expiry ${ymd(existing.expiryDate)}. Use a different batch number or the same expiry.`,
+        },
+      ]);
+    }
+
+    const $set = { purchaseRate: round2(netRate(item)) };
+    if (item.mrp) $set.mrp = Number(item.mrp);
+    if (existing.quantity <= 0) {
+      $set.expiryDate = expiryDate;
+      $set.mfgDate = mfgDate;
+    } else {
+      if (expiryDate && !existing.expiryDate) $set.expiryDate = expiryDate;
+      if (mfgDate && !existing.mfgDate) $set.mfgDate = mfgDate;
+    }
+    await ProductBatch.updateOne({ _id: existing._id }, { $set, $inc: { quantity: qty } }, { session });
+  }
+};
+
+// strict=true (edit): stop if part of the batch is already sold.  strict=false (cancel): clamp.
+export const reverseBatchesForPurchase = async (purchase, session = null, { strict = true } = {}) => {
+  if (!(await isBatchTrackingOn(purchase.store, session))) return;
+
+  for (const item of purchase.items || []) {
+    const qty = Number(item.quantity || 0);
+    if (!item.product || qty <= 0) continue;
+    const batchNo = clean(item.batchNo) || DEFAULT_BATCH_NO;
+
+    const batch = await ProductBatch.findOne({
+      store: purchase.store,
+      product: item.product,
+      batchNo,
+    }).session(session);
+
+    if (!batch) {
+      // purchase predates batch tracking → its stock sits in the OPENING batch
+      await ProductBatch.updateOne(
+        { store: purchase.store, product: item.product, isOpening: true, quantity: { $gte: qty } },
+        { $inc: { quantity: -qty } },
+        { session }
+      );
+      continue;
+    }
+
+    if (strict && batch.quantity < qty) {
+      throw new ApiError(409, 'Batch already used', [
+        {
+          source: 'body',
+          field: 'items',
+          message: `${item.name}: batch ${batchNo} has only ${batch.quantity} left (purchased ${qty}). Part of this stock is already sold/adjusted.`,
+        },
+      ]);
+    }
+    const take = Math.min(qty, Math.max(batch.quantity, 0));
+    if (take > 0) await ProductBatch.updateOne({ _id: batch._id }, { $inc: { quantity: -take } }, { session });
+  }
+};
+
+/* ───────────────────────── SALE ───────────────────────── */
+
+export const allocateBatchesForSale = async (invoice, session = null) => {
+  if (!(await isBatchTrackingOn(invoice.store, session))) return;
+
+  for (const item of invoice.items || []) {
+    const qty = Number(item.quantity || 0);
+    if (!item.batch || qty <= 0) continue;
+
+    const batch = await ProductBatch.findOne({ _id: item.batch, store: invoice.store }).session(session);
+    if (!batch) throw new ApiError(404, `Batch not found for ${item.name}`);
+    if (item.product && String(batch.product) !== String(item.product)) {
+      throw new ApiError(400, `Batch ${batch.batchNo} does not belong to ${item.name}`);
+    }
+    if (isExpired(batch.expiryDate)) {
+      throw new ApiError(400, 'Expired batch', [
+        { source: 'body', field: 'items', message: `${item.name}: batch ${batch.batchNo} expired on ${ymd(batch.expiryDate)}` },
+      ]);
+    }
+
+    const updated = await ProductBatch.findOneAndUpdate(
+      { _id: batch._id, quantity: { $gte: qty } },
+      { $inc: { quantity: -qty } },
+      { new: true, session }
+    );
+    if (!updated) {
+      throw new ApiError(400, 'Insufficient batch stock', [
+        {
+          source: 'body',
+          field: 'items',
+          message: `${item.name}: batch ${batch.batchNo} has only ${Math.max(batch.quantity, 0)}, required ${qty}`,
+        },
+      ]);
+    }
+  }
+};
+
+export const restoreBatchesForSale = async (invoice, session = null) => {
+  if (!(await isBatchTrackingOn(invoice.store, session))) return;
+  for (const item of invoice.items || []) {
+    const qty = Number(item.quantity || 0);
+    if (!item.batch || qty <= 0) continue;
+    await ProductBatch.updateOne({ _id: item.batch, store: invoice.store }, { $inc: { quantity: qty } }, { session });
+  }
+};
+
+/* ───────────────────────── PRODUCT FORM / MANUAL ADJUST ───────────────────────── */
+
+// Opening stock batch (product add/edit form). Creates only when quantityDelta > 0.
+export const upsertOpeningBatch = async (
+  { store, product, batchNo, mfgDate, expiryDate, quantityDelta = 0, rate = 0 },
+  session = null
+) => {
+  const existing = await ProductBatch.findOne({ store, product, isOpening: true }).session(session);
+
+  if (!existing) {
+    if (quantityDelta <= 0) return null;
+    const [b] = await ProductBatch.create(
+      [
+        {
+          store,
+          product,
+          batchNo: clean(batchNo) || 'OPENING',
+          mfgDate: mfgDate || null,
+          expiryDate: expiryDate || null,
+          quantity: quantityDelta,
+          purchaseRate: round2(rate),
+          isOpening: true,
+        },
+      ],
+      { session }
+    );
+    return b;
+  }
+
+  const $set = {};
+  if (clean(batchNo)) $set.batchNo = clean(batchNo);
+  if (mfgDate !== undefined) $set.mfgDate = mfgDate || null;
+  if (expiryDate !== undefined) $set.expiryDate = expiryDate || null;
+  if (rate) $set.purchaseRate = round2(rate);
+
+  const update = {};
+  if (Object.keys($set).length) update.$set = $set;
+  if (quantityDelta) update.$inc = { quantity: quantityDelta };
+  if (!Object.keys(update).length) return existing;
+
+  const filter = { _id: existing._id };
+  if (quantityDelta < 0) filter.quantity = { $gte: Math.abs(quantityDelta) };
+  const updated = await ProductBatch.findOneAndUpdate(filter, update, { new: true, session });
+  if (!updated) throw new ApiError(400, 'Cannot reduce opening stock below the quantity already sold from this batch');
+  return updated;
+};
+
+// Manual stock adjust (damage / expired / correction) against a specific batch
+export const adjustBatchQuantity = async ({ store, product, batchId, delta }, session = null) => {
+  if (!mongoose.isValidObjectId(batchId) || !delta) return;
+  const filter = { _id: batchId, store, product };
+  if (delta < 0) filter.quantity = { $gte: Math.abs(delta) };
+  const updated = await ProductBatch.findOneAndUpdate(filter, { $inc: { quantity: delta } }, { new: true, session });
+  if (!updated) throw new ApiError(400, 'Batch not found or insufficient batch stock for this adjustment');
+};
+
+// one-time: existing stock → OPENING batch (called when the setting is turned ON)
+export const bootstrapBatches = async (storeId) => {
+  const products = await Product.find({ store: storeId, currentStock: { $gt: 0 } })
+    .select('_id costPrice currentStock')
+    .lean();
+  let created = 0;
+  for (const p of products) {
+    if (await ProductBatch.exists({ store: storeId, product: p._id })) continue;
+    await ProductBatch.create({
+      store: storeId,
+      product: p._id,
+      batchNo: 'OPENING',
+      quantity: p.currentStock,
+      purchaseRate: p.costPrice || 0,
+      isOpening: true,
+    });
+    created++;
+  }
+  return { created };
+};
+
+/* ───────────────────────── EXPIRY REPORT ───────────────────────── */
+
+export const getExpiryReport = async ({ store, status = 'expiring', days = 30, search = '', startDate, endDate }) => {
+  const today = startOfToday();
+  const upper = new Date(today.getTime() + (days + 1) * DAY);
+
+  const match = { store: oid(store), quantity: { $gt: 0 }, expiryDate: { $ne: null } };
+  if (startDate && endDate) match.expiryDate = { $gte: new Date(startDate), $lte: new Date(endDate) };
+  else if (status === 'expired') match.expiryDate = { $lt: today };
+  else if (status === 'expiring') match.expiryDate = { $gte: today, $lt: upper };
+
+  const q = clean(search).slice(0, 50);
+  const rx = q ? new RegExp(escapeRegex(q), 'i') : null;
+
+  const rows = await ProductBatch.aggregate([
+    { $match: match },
+    {
+      $lookup: {
+        from: 'products',
+        localField: 'product',
+        foreignField: '_id',
+        as: 'p',
+        pipeline: [{ $project: { name: 1, unit: 1, hsn: 1, barcodes: 1 } }],
+      },
+    },
+    { $unwind: '$p' },
+    ...(rx ? [{ $match: { $or: [{ 'p.name': rx }, { batchNo: rx }, { 'p.barcodes': rx }] } }] : []),
+    { $addFields: { daysLeft: { $floor: { $divide: [{ $subtract: ['$expiryDate', today] }, DAY] } } } },
+    { $sort: { expiryDate: 1, 'p.name': 1 } },
+    {
+      $project: {
+        batchNo: 1,
+        mfgDate: 1,
+        expiryDate: 1,
+        quantity: 1,
+        purchaseRate: 1,
+        daysLeft: 1,
+        productId: '$p._id',
+        productName: '$p.name',
+        unit: '$p.unit',
+        hsn: '$p.hsn',
+        barcode: { $arrayElemAt: ['$p.barcodes', 0] },
+      },
+    },
+  ]);
+
+  const data = rows.map((r) => ({
+    ...r,
+    severity: r.daysLeft < 0 ? 'expired' : r.daysLeft <= 7 ? 'critical' : r.daysLeft <= days ? 'warning' : 'ok',
+    stockValue: round2(r.quantity * (r.purchaseRate || 0)),
+  }));
+
+  const sum = (arr, k) => round2(arr.reduce((s, r) => s + Number(r[k] || 0), 0));
+  const expired = data.filter((r) => r.severity === 'expired');
+  const soon = data.filter((r) => r.severity === 'critical' || r.severity === 'warning');
+
+  return {
+    summary: {
+      totalBatches: data.length,
+      totalValue: sum(data, 'stockValue'),
+      expired: { batches: expired.length, qty: sum(expired, 'quantity'), value: sum(expired, 'stockValue') },
+      expiring: { batches: soon.length, qty: sum(soon, 'quantity'), value: sum(soon, 'stockValue') },
+      critical: data.filter((r) => r.severity === 'critical').length,
+    },
+    rows: data,
+  };
+};

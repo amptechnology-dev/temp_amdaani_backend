@@ -9,9 +9,10 @@ const router = Router();
 router.use(authenticate, requireBatchTracking);
 router.get('/scan', batchController.scanBarcode);
 router.get('/generate-barcode', batchController.generateBarcode);
-router.get('/product/:productId/suggested', batchController.getSuggestedBatch); // ✅ NEW
+router.get('/product/:productId/suggested', batchController.getSuggestedBatch); 
 router.get('/product/:productId', batchController.getProductBatches);
 router.post('/bootstrap', batchController.bootstrapBatches);
 router.get('/expiry-report', requireFeature('reports'), batchController.getExpiryReport);
+router.get('/stock-report', requireFeature('reports'), batchController.getBatchStockReport);
 
 export default router;

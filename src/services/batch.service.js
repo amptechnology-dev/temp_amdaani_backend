@@ -523,3 +523,147 @@ export const getExpiryReport = async ({ store, status = 'expiring', days = 30, s
     rows: data,
   };
 };
+
+/* ───────────────────────── BATCH WISE STOCK REPORT ───────────────────────── */
+
+const severityOf = (daysLeft) => {
+  if (daysLeft === null || daysLeft === undefined) return 'none';
+  if (daysLeft < 0) return 'expired';
+  if (daysLeft <= 7) return 'critical';
+  if (daysLeft <= 30) return 'warning';
+  return 'ok';
+};
+
+export const getBatchStockReport = async ({ store, search = '', stock = 'instock', expiry = 'all', days = 30 }) => {
+  const today = startOfToday();
+  const upper = new Date(today.getTime() + (days + 1) * DAY);
+
+  const match = { store: oid(store) };
+
+  if (stock === 'instock') match.quantity = { $gt: 0 };
+  else if (stock === 'zero') match.quantity = { $lte: 0 };
+
+  if (expiry === 'expired') match.expiryDate = { $lt: today };
+  else if (expiry === 'expiring') match.expiryDate = { $gte: today, $lt: upper };
+  else if (expiry === 'valid') match.$or = [{ expiryDate: null }, { expiryDate: { $gte: today } }];
+  else if (expiry === 'none') match.expiryDate = null;
+
+  const q = clean(search).slice(0, 50);
+  const rx = q ? new RegExp(escapeRegex(q), 'i') : null;
+
+  const rows = await ProductBatch.aggregate([
+    { $match: match },
+    {
+      $lookup: {
+        from: 'products',
+        localField: 'product',
+        foreignField: '_id',
+        as: 'p',
+        pipeline: [{ $project: { name: 1, unit: 1, hsn: 1, barcodes: 1, currentStock: 1, status: 1 } }],
+      },
+    },
+    { $unwind: '$p' },
+    { $match: { 'p.status': { $ne: 'cancelled' } } },
+    ...(rx ? [{ $match: { $or: [{ 'p.name': rx }, { 'p.barcodes': rx }] } }] : []),
+    {
+      $project: {
+        mfgDate: 1,
+        expiryDate: 1,
+        quantity: 1,
+        purchaseRate: 1,
+        createdAt: 1,
+        isOpening: 1,
+        // batch no যদি product-এর barcode হয় তবেই barcode হিসেবে দেখাবে (auto batch no দেখানো হয় না)
+        batchBarcode: {
+          $cond: [{ $in: ['$batchNo', { $ifNull: ['$p.barcodes', []] }] }, '$batchNo', null],
+        },
+        productId: '$p._id',
+        productName: '$p.name',
+        unit: '$p.unit',
+        hsn: '$p.hsn',
+        barcode: { $arrayElemAt: ['$p.barcodes', 0] },
+        productStock: '$p.currentStock',
+      },
+    },
+  ]);
+
+  // ── product-wise grouping ──
+  const map = new Map();
+  for (const r of rows) {
+    const key = String(r.productId);
+    if (!map.has(key)) {
+      map.set(key, {
+        productId: r.productId,
+        productName: r.productName,
+        unit: r.unit,
+        hsn: r.hsn,
+        barcode: r.barcode || null,
+        productStock: Number(r.productStock || 0),
+        totalQty: 0,
+        totalValue: 0,
+        batches: [],
+      });
+    }
+    const g = map.get(key);
+    const daysLeft = r.expiryDate ? Math.floor((new Date(r.expiryDate) - today) / DAY) : null;
+    const stockValue = round2(Number(r.quantity || 0) * Number(r.purchaseRate || 0));
+
+    g.batches.push({
+      _id: r._id,
+      barcode: r.batchBarcode,
+      mfgDate: r.mfgDate,
+      expiryDate: r.expiryDate,
+      createdAt: r.createdAt,
+      isOpening: !!r.isOpening,
+      quantity: Number(r.quantity || 0),
+      purchaseRate: Number(r.purchaseRate || 0),
+      stockValue,
+      daysLeft,
+      severity: severityOf(daysLeft),
+    });
+    g.totalQty = round2(g.totalQty + Number(r.quantity || 0));
+    g.totalValue = round2(g.totalValue + stockValue);
+  }
+
+  // ── কোনো batch-এ নেই এমন stock (product stock − সব batch-এর যোগফল) ──
+  const ids = [...map.values()].map((g) => g.productId);
+  if (ids.length) {
+    const allBatchQty = await ProductBatch.aggregate([
+      { $match: { store: oid(store), product: { $in: ids } } },
+      { $group: { _id: '$product', qty: { $sum: '$quantity' } } },
+    ]);
+    const qtyMap = new Map(allBatchQty.map((x) => [String(x._id), x.qty]));
+    for (const g of map.values()) {
+      g.unbatchedQty = round2(Math.max(g.productStock - Number(qtyMap.get(String(g.productId)) || 0), 0));
+    }
+  }
+
+  const products = [...map.values()]
+    .map((g) => ({
+      ...g,
+      batches: g.batches.sort((a, b) => {
+        const ae = a.expiryDate ? +new Date(a.expiryDate) : Infinity;
+        const be = b.expiryDate ? +new Date(b.expiryDate) : Infinity;
+        if (ae !== be) return ae - be; // FEFO
+        return +new Date(a.createdAt) - +new Date(b.createdAt);
+      }),
+    }))
+    .sort((a, b) => String(a.productName).localeCompare(String(b.productName)));
+
+  const all = products.flatMap((p) => p.batches);
+  const sum = (arr, k) => round2(arr.reduce((s, r) => s + Number(r[k] || 0), 0));
+  const expired = all.filter((b) => b.severity === 'expired');
+  const soon = all.filter((b) => b.severity === 'critical' || b.severity === 'warning');
+
+  return {
+    summary: {
+      totalProducts: products.length,
+      totalBatches: all.length,
+      totalQty: sum(all, 'quantity'),
+      totalValue: sum(all, 'stockValue'),
+      expired: { batches: expired.length, qty: sum(expired, 'quantity'), value: sum(expired, 'stockValue') },
+      expiring: { batches: soon.length, qty: sum(soon, 'quantity'), value: sum(soon, 'stockValue') },
+    },
+    products,
+  };
+};

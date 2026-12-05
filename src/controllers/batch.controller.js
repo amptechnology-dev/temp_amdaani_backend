@@ -49,3 +49,19 @@ export const getExpiryReport = expressAsyncHandler(async (req, res) => {
   });
   return new ApiResponse(200, report, 'Expiry report fetched successfully').send(res);
 });
+
+export const getBatchStockReport = expressAsyncHandler(async (req, res) => {
+  const { search = '' } = req.query;
+  const stock = ['instock', 'zero', 'all'].includes(req.query.stock) ? req.query.stock : 'instock';
+  const expiry = ['all', 'expired', 'expiring', 'valid', 'none'].includes(req.query.expiry) ? req.query.expiry : 'all';
+  const days = Math.min(Math.max(parseInt(req.query.days, 10) || 30, 1), 365);
+
+  const report = await batchService.getBatchStockReport({
+    store: req.user.store,
+    search,
+    stock,
+    expiry,
+    days,
+  });
+  return new ApiResponse(200, report, 'Batch wise stock report fetched successfully').send(res);
+});

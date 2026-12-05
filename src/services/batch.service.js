@@ -326,8 +326,21 @@ export const upsertOpeningBatch = async (
 ) => {
   const existing = await ProductBatch.findOne({ store, product, isOpening: true }).session(session);
 
-  if (!existing) {
-    if (quantityDelta <= 0) return null;
+    if (!existing) {
+    const hasDates = Boolean(mfgDate || expiryDate);
+
+    // এখনো কোনো batch-এ নেই এমন stock = product stock − সব batch-এর যোগফল
+    const prod = await Product.findById(product).select('currentStock').session(session).lean();
+    const agg = await ProductBatch.aggregate([
+      { $match: { store: oid(store), product: oid(product) } },
+      { $group: { _id: null, qty: { $sum: '$quantity' } } },
+    ]).session(session);
+    const unbatched = Math.max(Number(prod?.currentStock || 0) - Number(agg[0]?.qty || 0), 0);
+    const qty = Math.max(unbatched, Number(quantityDelta) > 0 ? Number(quantityDelta) : 0);
+
+    // stock-ও নেই, তারিখও নেই → বানানোর কিছু নেই
+    if (qty <= 0 && !hasDates) return null;
+
     const [b] = await ProductBatch.create(
       [
         {
@@ -336,7 +349,7 @@ export const upsertOpeningBatch = async (
           batchNo: clean(batchNo) || (await generateBatchNo(store, product, session)),
           mfgDate: mfgDate || null,
           expiryDate: expiryDate || null,
-          quantity: quantityDelta,
+          quantity: qty,
           purchaseRate: round2(rate),
           isOpening: true,
         },

@@ -120,10 +120,12 @@ export const updateProductSchema = {
       tags: yup.array().of(yup.string().trim().max(50)),
       status: yup.string().oneOf(statusEnum, 'Invalid status'),
       barcode: yup.string().trim().max(64).nullable(),
+      barcodeGenerated: yup.boolean().nullable(),
       batchNo: yup.string().trim().max(50).nullable(),
       mfgDate: yup.date().nullable().typeError('Invalid manufacture date'),
       expiryDate: yup.date().nullable().typeError('Invalid expiry date'),
       barcode: yup.string().trim().max(64).nullable(),
+      barcodeGenerated: yup.boolean().nullable(),
       batchNo: yup.string().trim().max(50).nullable(),
       mfgDate: yup.date().nullable().typeError('Invalid manufacture date'),
       expiryDate: yup.date().nullable().typeError('Invalid expiry date'),
@@ -153,5 +155,12 @@ export const adjustStockSchema = {
     batchId: yup.string(),
 
     remarks: yup.string().trim().max(500),
+
+    batchId: yup.string().nullable(),
+    newBatch: yup.boolean().nullable(),
+    barcode: yup.string().trim().max(64).nullable(),
+    barcodeGenerated: yup.boolean().nullable(),
+    mfgDate: yup.date().nullable().typeError('Invalid manufacture date'),
+    expiryDate: yup.date().nullable().typeError('Invalid expiry date'),
   }),
 };

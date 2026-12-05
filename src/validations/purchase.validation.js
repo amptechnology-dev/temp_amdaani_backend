@@ -28,6 +28,7 @@ const purchaseItemSchema = yup.object().shape({
   expiryDate: looseDate('expiry date'),
   mfgDate: looseDate('manufacture date'),
   barcode: yup.string().trim().max(64).nullable(),
+  barcodeAsBatch: yup.boolean().nullable(),
   previousQuantity: yup.number().default(0),
   mrp: yup.number().nullable(),
   rate: yup.number().required('Rate is required').min(0),

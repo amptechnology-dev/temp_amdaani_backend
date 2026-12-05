@@ -16,11 +16,22 @@ import {
   assertValidDates,
   upsertOpeningBatch,
   adjustBatchQuantity,
+  addStockToNewBatch,
+  isBatchTrackingOn,
 } from './batch.service.js';
 
 export const createProduct = async (data, session = null) => {
   try {
-    const { openingStock = 0, value = 0, barcode, batchNo, mfgDate, expiryDate, ...productData } = data;
+    const {
+      openingStock = 0,
+      value = 0,
+      barcode,
+      batchNo,
+      mfgDate,
+      expiryDate,
+      barcodeGenerated,
+      ...productData
+    } = data;
 
     const store = await Store.findById(productData.store).session(session);
     if (!store) throw new Error('Store not found');
@@ -173,7 +184,7 @@ export const getProductById = async (id) => {
 };
 
 export const updateProductById = async (id, data, session = null) => {
-  const { openingStock, value, barcode, batchNo, mfgDate, expiryDate, ...updateData } = data;
+  const { openingStock, value, barcode, batchNo, mfgDate, expiryDate, barcodeGenerated, ...updateData } = data;
 
   const product = await Product.findById(id).session(session);
   if (!product) return null;
@@ -199,12 +210,15 @@ export const updateProductById = async (id, data, session = null) => {
     throw new Error('Opening stock quantity cannot be 0 while opening stock value is greater than 0');
   }
 
+  let newBarcodeAsBatch = false;
+
   try {
     // ✅ NEW: primary barcode change (old alias barcodes stay)
     const code = String(barcode || '').trim();
     if (batchOn && code && product.barcodes?.[0] !== code) {
       await assertBarcodesFree(store._id, [code], product._id, session);
       product.barcodes = [code, ...(product.barcodes || []).slice(1).filter((b) => b !== code)];
+      newBarcodeAsBatch = Boolean(barcodeGenerated);
     }
 
     if (isStockUpdate) {
@@ -239,14 +253,13 @@ export const updateProductById = async (id, data, session = null) => {
       await stockTransaction.save({ session });
     }
 
-    // ✅ NEW: keep the opening batch in sync
-    if (batchOn && (diff !== 0 || batchNo !== undefined || mfgDate !== undefined || expiryDate !== undefined)) {
+    if (batchOn && (diff !== 0 || newBarcodeAsBatch || mfgDate !== undefined || expiryDate !== undefined)) {
       assertValidDates(mfgDate, expiryDate, saved.name);
       await upsertOpeningBatch(
         {
           store: store._id,
           product: saved._id,
-          batchNo,
+          batchNo: newBarcodeAsBatch ? String(barcode).trim() : undefined,
           mfgDate,
           expiryDate,
           quantityDelta: diff,
@@ -457,7 +470,6 @@ const adjustProductStockForSale = async (data, session = null) => {
 
 export { adjustProductStockForSale };
 
-
 export const reverseStockAfterPurchaseDelete = async (purchase, session = null) => {
   const { items = [], date, _id: purchaseId } = purchase;
 
@@ -578,8 +590,41 @@ export const adjustProductStock = async (data, session = null) => {
     ]);
   }
 
-  if (data.adjustBatch && batchId) {
-    await adjustBatchQuantity({ store: product.store, product: productId, batchId, delta: qty }, session);
+    // ✅ Batch tracking ON হলে batch-wise stock adjust
+  let finalBatchId = batchId;
+  if (data.adjustBatch && (await isBatchTrackingOn(product.store, session))) {
+    try {
+      if (qty > 0 && data.newBatch) {
+        // Add Stock → নতুন batch
+        const nb = await addStockToNewBatch(
+          {
+            store: product.store,
+            product: productId,
+            barcode: data.barcode,
+            barcodeGenerated: data.barcodeGenerated,
+            mfgDate: data.mfgDate,
+            expiryDate: data.expiryDate,
+            quantity: qty,
+            rate: Number(rate) || Number(product.costPrice) || 0,
+          },
+          session
+        );
+        finalBatchId = nb._id;
+      } else if (batchId) {
+        // আগের batch-এ add বা reduce
+        await adjustBatchQuantity({ store: product.store, product: productId, batchId, delta: qty }, session);
+      } else {
+        throw new ApiError(400, 'Batch required', [
+          { source: 'body', field: 'batchId', message: 'Please select a batch for this stock adjustment' },
+        ]);
+      }
+    } catch (err) {
+      // session ছাড়া চললে product stock আগেই বদলে গেছে → ফেরত দাও
+      if (!session) {
+        await Product.updateOne({ _id: product._id }, { $inc: { currentStock: -qty } });
+      }
+      throw err;
+    }
   }
 
   // ==========================
@@ -588,7 +633,7 @@ export const adjustProductStock = async (data, session = null) => {
   const stockTransaction = new StockTransaction({
     product: productId,
     store: product.store,
-    batch: batchId,
+    batch: finalBatchId,
     date,
     transactionType: transactionType || 'MANUAL',
     quantity: Math.abs(qty),
@@ -1086,7 +1131,6 @@ export const getProductSuggestions = async (storeId, search = '') => {
 };
 
 const escapeRegex = (str = '') => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
 
 export const querySalesReport = async (store, filters = {}, options = {}) => {
   const {

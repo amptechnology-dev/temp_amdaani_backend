@@ -72,6 +72,19 @@ export const assertBarcodesFree = async (storeId, codes, excludeProductId = null
   }
 };
 
+// hidden batch number: B + YYMMDD + 4 random chars (store + product-এর মধ্যে unique)
+export const generateBatchNo = async (storeId, productId, session = null) => {
+  const d = new Date();
+  const stamp =
+    String(d.getFullYear()).slice(2) + String(d.getMonth() + 1).padStart(2, '0') + String(d.getDate()).padStart(2, '0');
+  for (let i = 0; i < 10; i++) {
+    const no = `B${stamp}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+    const taken = await ProductBatch.exists({ store: storeId, product: productId, batchNo: no }).session(session);
+    if (!taken) return no;
+  }
+  throw new ApiError(500, 'Could not generate batch number, please try again');
+};
+
 /* ───────────────────────── BATCH QUERIES ───────────────────────── */
 
 const fefoSort = (a, b) => {
@@ -117,7 +130,13 @@ export const resolveScan = async (storeId, code) => {
   const product = await Product.findOne({ store: storeId, barcodes: c, status: { $ne: 'cancelled' } }).lean();
   if (!product) return { found: false, code: c };
   const batches = await getBatchesForProduct(storeId, product._id);
-  return { found: true, product, batches, suggestedBatch: batches.find((b) => !b.isExpired) || null };
+  const exact = batches.find((b) => b.batchNo === c && !b.isExpired && b.quantity > 0);
+  return {
+    found: true,
+    product,
+    batches,
+    suggestedBatch: exact || batches.find((b) => !b.isExpired) || null,
+  };
 };
 
 /* ───────────────────────── PURCHASE ───────────────────────── */
@@ -125,17 +144,28 @@ export const resolveScan = async (storeId, code) => {
 export const applyBatchesForPurchase = async (purchase, session = null) => {
   if (!(await isBatchTrackingOn(purchase.store, session))) return;
 
+  let batchNoAssigned = false;
   for (const item of purchase.items || []) {
     const qty = Number(item.quantity || 0);
     if (!item.product || qty <= 0) continue;
 
-    const batchNo = clean(item.batchNo) || DEFAULT_BATCH_NO;
+    const barcode = clean(item.barcode);
     const mfgDate = item.mfgDate || null;
     const expiryDate = item.expiryDate || null;
     assertValidDates(mfgDate, expiryDate, item.name);
 
+    // ✅ Generate বাটনের barcode → barcode-ই batch no
+    // নাহলে আগের batch no (edit), তাও না থাকলে নতুন auto-generate
+    const batchNo =
+      item.barcodeAsBatch && barcode
+        ? barcode
+        : clean(item.batchNo) || (await generateBatchNo(purchase.store, item.product, session));
+    if (clean(item.batchNo) !== batchNo) {
+      item.batchNo = batchNo; // purchase-এ save থাকবে, যাতে edit/cancel-এ reverse হয়
+      batchNoAssigned = true;
+    }
+
     // barcode typed on the purchase line → becomes an alias of this product
-    const barcode = clean(item.barcode);
     if (barcode) {
       await assertBarcodesFree(purchase.store, [barcode], item.product, session);
       await Product.updateOne(
@@ -192,6 +222,10 @@ export const applyBatchesForPurchase = async (purchase, session = null) => {
     }
     await ProductBatch.updateOne({ _id: existing._id }, { $set, $inc: { quantity: qty } }, { session });
   }
+  if (batchNoAssigned && typeof purchase.save === 'function') {
+    purchase.markModified('items');
+    await purchase.save({ session });
+  }
 };
 
 // strict=true (edit): stop if part of the batch is already sold.  strict=false (cancel): clamp.
@@ -245,11 +279,15 @@ export const allocateBatchesForSale = async (invoice, session = null) => {
     const batch = await ProductBatch.findOne({ _id: item.batch, store: invoice.store }).session(session);
     if (!batch) throw new ApiError(404, `Batch not found for ${item.name}`);
     if (item.product && String(batch.product) !== String(item.product)) {
-      throw new ApiError(400, `Batch ${batch.batchNo} does not belong to ${item.name}`);
+      throw new ApiError(400, `Selected batch does not belong to ${item.name}`);
     }
     if (isExpired(batch.expiryDate)) {
       throw new ApiError(400, 'Expired batch', [
-        { source: 'body', field: 'items', message: `${item.name}: batch ${batch.batchNo} expired on ${ymd(batch.expiryDate)}` },
+        {
+          source: 'body',
+          field: 'items',
+          message: `${item.name}: this batch expired on ${ymd(batch.expiryDate)}`
+        },
       ]);
     }
 
@@ -263,7 +301,7 @@ export const allocateBatchesForSale = async (invoice, session = null) => {
         {
           source: 'body',
           field: 'items',
-          message: `${item.name}: batch ${batch.batchNo} has only ${Math.max(batch.quantity, 0)}, required ${qty}`,
+          message: `${item.name}: this batch has only ${Math.max(batch.quantity, 0)}, required ${qty}`,
         },
       ]);
     }
@@ -295,7 +333,7 @@ export const upsertOpeningBatch = async (
         {
           store,
           product,
-          batchNo: clean(batchNo) || 'OPENING',
+          batchNo: clean(batchNo) || (await generateBatchNo(store, product, session)),
           mfgDate: mfgDate || null,
           expiryDate: expiryDate || null,
           quantity: quantityDelta,
@@ -333,6 +371,55 @@ export const adjustBatchQuantity = async ({ store, product, batchId, delta }, se
   if (delta < 0) filter.quantity = { $gte: Math.abs(delta) };
   const updated = await ProductBatch.findOneAndUpdate(filter, { $inc: { quantity: delta } }, { new: true, session });
   if (!updated) throw new ApiError(400, 'Batch not found or insufficient batch stock for this adjustment');
+};
+
+// Stock adjust-এর সময় নতুন batch বানিয়ে তাতে qty add করা
+// barcodeGenerated = true → barcode-ই batch no, নাহলে auto-generate
+export const addStockToNewBatch = async (
+  { store, product, barcode, barcodeGenerated, mfgDate, expiryDate, quantity, rate = 0 },
+  session = null
+) => {
+  const code = clean(barcode);
+  const mfg = mfgDate || null;
+  const exp = expiryDate || null;
+
+  assertValidDates(mfg, exp, 'Item');
+  if (exp && isExpired(exp)) {
+    throw new ApiError(400, 'Expiry date is already in the past', [
+      { source: 'body', field: 'expiryDate', message: 'Cannot add stock with an expiry date in the past' },
+    ]);
+  }
+
+  // barcode এই product-এর alias হয়ে যাবে (অন্য product-এর হলে error)
+  if (code) {
+    await assertBarcodesFree(store, [code], product, session);
+    await Product.updateOne({ _id: product, store }, { $addToSet: { barcodes: code } }, { session });
+  }
+
+  const batchNo = barcodeGenerated && code ? code : await generateBatchNo(store, product, session);
+
+  const exists = await ProductBatch.exists({ store, product, batchNo }).session(session);
+  if (exists) {
+    throw new ApiError(409, 'This batch already exists', [
+      { source: 'body', field: 'batchId', message: 'This batch already exists, please select it from the list' },
+    ]);
+  }
+
+  const [batch] = await ProductBatch.create(
+    [
+      {
+        store,
+        product,
+        batchNo,
+        mfgDate: mfg,
+        expiryDate: exp,
+        quantity: Number(quantity),
+        purchaseRate: round2(rate),
+      },
+    ],
+    { session }
+  );
+  return batch;
 };
 
 // one-time: existing stock → OPENING batch (called when the setting is turned ON)

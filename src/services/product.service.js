@@ -39,14 +39,16 @@ export const createProduct = async (data, session = null) => {
     const currentFY = store.currentFinancialYear;
     if (!currentFY) throw new Error('Current financial year not found');
 
-    const batchOn = !!store.settings?.batchTracking;
+    const barcodeOn = !!store.settings?.batchTracking;
+    const batchOn = barcodeOn || !!store.settings?.batchNumberTracking;
     const code = String(barcode || '').trim();
+
     if (batchOn) {
       assertValidDates(mfgDate, expiryDate, productData.name);
-      if (code) {
-        await assertBarcodesFree(store._id, [code], null, session);
-        productData.barcodes = [code];
-      }
+    }
+    if (barcodeOn && code) {
+      await assertBarcodesFree(store._id, [code], null, session);
+      productData.barcodes = [code];
     }
 
     productData.financialYearStocks = [
@@ -71,14 +73,15 @@ export const createProduct = async (data, session = null) => {
     });
     await stockTransaction.save({ session });
 
-    // ✅ NEW: opening stock goes into its own batch
+    // Opening stock > 0 হলেই batch number তৈরি হবে, নাহলে হবে না
     const qty = Number(openingStock) || 0;
     if (batchOn && qty > 0) {
       await upsertOpeningBatch(
         {
           store: store._id,
           product: saveData._id,
-          batchNo,
+          // Generate বাটনের barcode হলে barcode-ই batch no, নাহলে auto-generate
+          batchNo: barcodeOn && barcodeGenerated && code ? code : undefined,
           mfgDate,
           expiryDate,
           quantityDelta: qty,
@@ -91,7 +94,7 @@ export const createProduct = async (data, session = null) => {
     return saveData;
   } catch (error) {
     handleDuplicateKeyError(error, Product);
-    throw error; // ✅ previously other errors were swallowed here
+    throw error;
   }
 };
 
@@ -195,7 +198,8 @@ export const updateProductById = async (id, data, session = null) => {
   const currentFY = store.currentFinancialYear;
   if (!currentFY) throw new Error('Current financial year not found');
 
-  const batchOn = !!store.settings?.batchTracking;
+  const barcodeOn = !!store.settings?.batchTracking;
+  const batchOn = barcodeOn || !!store.settings?.batchNumberTracking;
 
   const fyIndex = product.financialYearStocks.findIndex((fy) => fy.financialYear === currentFY);
   const previousOpeningStock = fyIndex > -1 ? Number(product.financialYearStocks[fyIndex].stock) || 0 : 0;
@@ -213,9 +217,9 @@ export const updateProductById = async (id, data, session = null) => {
   let newBarcodeAsBatch = false;
 
   try {
-    // ✅ NEW: primary barcode change (old alias barcodes stay)
+    // primary barcode বদল (শুধু Barcode mode)
     const code = String(barcode || '').trim();
-    if (batchOn && code && product.barcodes?.[0] !== code) {
+    if (barcodeOn && code && product.barcodes?.[0] !== code) {
       await assertBarcodesFree(store._id, [code], product._id, session);
       product.barcodes = [code, ...(product.barcodes || []).slice(1).filter((b) => b !== code)];
       newBarcodeAsBatch = Boolean(barcodeGenerated);
@@ -253,6 +257,7 @@ export const updateProductById = async (id, data, session = null) => {
       await stockTransaction.save({ session });
     }
 
+    // Opening batch sync। Opening stock না থাকলে upsertOpeningBatch নিজেই কিছু বানায় না
     if (batchOn && (diff !== 0 || newBarcodeAsBatch || mfgDate !== undefined || expiryDate !== undefined)) {
       assertValidDates(mfgDate, expiryDate, saved.name);
       await upsertOpeningBatch(

@@ -47,6 +47,7 @@ const storeSchema = new mongoose.Schema(
       showPurchaseRateInSale: { type: Boolean, default: false },
       purchaseOrderManagement: { type: Boolean, default: false },
       batchTracking: { type: Boolean, default: false },
+      batchNumberTracking: { type: Boolean, default: false },
       printMode: {
         type: String,
         enum: ['a4', 'a5', 'thermal'],

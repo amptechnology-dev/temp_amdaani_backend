@@ -5,23 +5,69 @@ on:
     branches:
       - main
 
-jobs:
-  deploy:
-    runs-on: ubuntu-latest
+concurrency:
+  group: amdaani-deploy
+  cancel-in-progress: false
 
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ghcr.io/amptechnology-dev/temp_amdaani_backend
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4.2.2
 
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGE_NAME }}:latest
+            ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
       - name: Deploy Via SSH
         uses: appleboy/ssh-action@v1.0.3
+        env:
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           host: ${{ secrets.SSH_HOST }}
           username: ${{ secrets.SSH_USERNAME }}
           key: ${{ secrets.SSH_KEY }}
           port: 22
           command_timeout: 20m
+          envs: GHCR_USER,GHCR_TOKEN
           script: |
+            set -e
+
             # Clone repo if this is the first deploy
             if [ ! -d "/home/ubuntu/temp_amdaani_backend" ]; then
               git clone https://github.com/amptechnology-dev/temp_amdaani_backend.git /home/ubuntu/temp_amdaani_backend
@@ -29,7 +75,7 @@ jobs:
 
             cd /home/ubuntu/temp_amdaani_backend
 
-            # Pull latest code
+            # Pull latest code (compose file, nginx config, scripts)
             git fetch origin main
             git reset --hard origin/main
 
@@ -41,9 +87,12 @@ jobs:
             sudo chown -R ubuntu:ubuntu ./certbot
             chmod -R 755 ./certbot
 
-            # Run SSL setup:
-            #   - First push:  generates SSL cert, then starts full stack
-            #   - Later pushes: skips SSL, just rebuilds and redeploys app
+            # Pull the prebuilt app image from GHCR (no build on the server)
+            echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+            docker compose pull app
+            docker logout ghcr.io
+
+            # SSL setup / redeploy of the stack
             bash ./init-ssl.sh
 
             # Remove dangling images to free up disk space

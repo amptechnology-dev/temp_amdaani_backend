@@ -1,6 +1,6 @@
 services:
   app:
-    build: .
+    image: ghcr.io/amptechnology-dev/temp_amdaani_backend:latest
     container_name: bun-app
     restart: unless-stopped
     env_file:

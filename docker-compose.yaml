@@ -7,6 +7,11 @@ services:
       - .env
     expose:
       - '8010'
+    logging:
+      driver: json-file
+      options:
+        max-size: '10m'
+        max-file: '3'
     command: >
       sh -c "
       export REDIS_IP=$$(getent hosts redis | awk '{print \$$1}') &&
@@ -34,6 +39,11 @@ services:
       - ./nginx/conf.d:/etc/nginx/conf.d
       - ./certbot/www:/var/www/certbot
       - ./certbot/conf:/etc/letsencrypt
+    logging:
+      driver: json-file
+      options:
+        max-size: '10m'
+        max-file: '3'
     networks:
       - app-network
 
@@ -43,6 +53,11 @@ services:
       - ./certbot/www:/var/www/certbot
       - ./certbot/conf:/etc/letsencrypt
     entrypoint: "/bin/sh -c 'trap exit TERM; while :; do certbot renew --quiet --webroot --webroot-path=/var/www/certbot; sleep 12h & wait $${!}; done'"
+    logging:
+      driver: json-file
+      options:
+        max-size: '10m'
+        max-file: '3'
     networks:
       - app-network
 
@@ -55,11 +70,16 @@ services:
       - '127.0.0.1:27017:27017'
     volumes:
       - mongodb-data:/data/db
+    logging:
+      driver: json-file
+      options:
+        max-size: '10m'
+        max-file: '3'
     networks:
       - app-network
     healthcheck:
-      test: ['CMD', 'mongosh', '--eval', "db.adminCommand('ping')"]
-      interval: 10s
+      test: ['CMD', 'mongosh', '--quiet', '--eval', "db.adminCommand('ping')"]
+      interval: 30s
       timeout: 5s
       retries: 5
       start_period: 20s
@@ -90,6 +110,11 @@ services:
     restart: unless-stopped
     volumes:
       - redis-data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: '10m'
+        max-file: '3'
     networks:
       - app-network
     healthcheck:

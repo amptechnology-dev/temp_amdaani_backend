@@ -18,6 +18,8 @@ import {
   adjustBatchQuantity,
   addStockToNewBatch,
   isBatchTrackingOn,
+  batchNoRequired,
+  assertBatchNoFormat,
 } from './batch.service.js';
 
 export const createProduct = async (data, session = null) => {
@@ -42,50 +44,53 @@ export const createProduct = async (data, session = null) => {
     const barcodeOn = !!store.settings?.batchTracking;
     const batchOn = barcodeOn || !!store.settings?.batchNumberTracking;
     const code = String(barcode || '').trim();
+    const qty = Number(openingStock) || 0;
+
+    // ✅ Manual batch no (type / generate). Fallback: generated barcode
+    const finalBatchNo = String(batchNo || '').trim() || (barcodeOn && barcodeGenerated && code ? code : '');
 
     if (batchOn) {
       assertValidDates(mfgDate, expiryDate, productData.name);
+      // opening stock dile batch no lagbei (product save er AGE check)
+      if (qty > 0 && !finalBatchNo) throw batchNoRequired(productData.name);
+      assertBatchNoFormat(finalBatchNo, productData.name);
     }
     if (barcodeOn && code) {
       await assertBarcodesFree(store._id, [code], null, session);
       productData.barcodes = [code];
     }
 
-    productData.financialYearStocks = [
-      { financialYear: currentFY, stock: Number(openingStock) || 0, value: Number(value) || 0 },
-    ];
-    productData.currentStock = Number(openingStock) || 0;
+    productData.financialYearStocks = [{ financialYear: currentFY, stock: qty, value: Number(value) || 0 }];
+    productData.currentStock = qty;
 
     const product = new Product(productData);
     const saveData = await product.save(session ? { session } : undefined);
 
-    const safeTotalAmount = Number((Number(value) || 0 * Math.abs(Number(openingStock) || 0)).toFixed(2));
+    const safeTotalAmount = Number((Number(value) || 0 * Math.abs(qty)).toFixed(2));
 
     const stockTransaction = new StockTransaction({
       product: saveData._id,
       store: product.store,
       date: product.createdAt,
       transactionType: StockTransactionType.OPENINGSTOCK,
-      quantity: Number(openingStock) || 0,
+      quantity: qty,
       direction: 'IN',
       rate: Number(value) || 0,
       totalAmount: safeTotalAmount,
     });
     await stockTransaction.save({ session });
 
-    // Opening stock > 0 হলেই batch number তৈরি হবে, নাহলে হবে না
-    const qty = Number(openingStock) || 0;
-    if (batchOn && qty > 0) {
+    // ✅ Batch no thaklei batch save hobe (opening stock 0 holeo, qty 0 batch)
+    if (batchOn && finalBatchNo) {
       await upsertOpeningBatch(
         {
           store: store._id,
           product: saveData._id,
-          // Generate বাটনের barcode হলে barcode-ই batch no, নাহলে auto-generate
-          batchNo: barcodeOn && barcodeGenerated && code ? code : undefined,
+          batchNo: finalBatchNo,
           mfgDate,
           expiryDate,
           quantityDelta: qty,
-          rate: (Number(value) || 0) / qty,
+          rate: qty > 0 ? (Number(value) || 0) / qty : 0,
         },
         session
       );
@@ -225,6 +230,21 @@ export const updateProductById = async (id, data, session = null) => {
       newBarcodeAsBatch = Boolean(barcodeGenerated);
     }
 
+    // ✅ Manual batch no (type / generate). Fallback: generated barcode
+    const typedBatchNo = String(batchNo || '').trim();
+    const finalBatchNo = typedBatchNo || (newBarcodeAsBatch ? code : '');
+    if (batchOn) assertBatchNoFormat(finalBatchNo, product.name);
+
+    // Opening stock barano hocche, kintu opening batch nei ar batch no-o deya nei → error (save er AGE)
+    if (batchOn && diff > 0 && !finalBatchNo) {
+      const hasOpening = await ProductBatch.exists({
+        store: store._id,
+        product: product._id,
+        isOpening: true,
+      }).session(session);
+      if (!hasOpening) throw batchNoRequired(product.name);
+    }
+
     if (isStockUpdate) {
       product.currentStock = (Number(product.currentStock) || 0) + diff;
       if (fyIndex > -1) {
@@ -258,13 +278,13 @@ export const updateProductById = async (id, data, session = null) => {
     }
 
     // Opening batch sync। Opening stock না থাকলে upsertOpeningBatch নিজেই কিছু বানায় না
-    if (batchOn && (diff !== 0 || newBarcodeAsBatch || mfgDate !== undefined || expiryDate !== undefined)) {
+    if (batchOn && (diff !== 0 || finalBatchNo || mfgDate !== undefined || expiryDate !== undefined)) {
       assertValidDates(mfgDate, expiryDate, saved.name);
       await upsertOpeningBatch(
         {
           store: store._id,
           product: saved._id,
-          batchNo: newBarcodeAsBatch ? String(barcode).trim() : undefined,
+          batchNo: finalBatchNo || undefined,
           mfgDate,
           expiryDate,
           quantityDelta: diff,
@@ -595,7 +615,7 @@ export const adjustProductStock = async (data, session = null) => {
     ]);
   }
 
-    // ✅ Batch tracking ON হলে batch-wise stock adjust
+  // ✅ Batch tracking ON হলে batch-wise stock adjust
   let finalBatchId = batchId;
   if (data.adjustBatch && (await isBatchTrackingOn(product.store, session))) {
     try {
@@ -605,6 +625,7 @@ export const adjustProductStock = async (data, session = null) => {
           {
             store: product.store,
             product: productId,
+            batchNo: data.batchNo,
             barcode: data.barcode,
             barcodeGenerated: data.barcodeGenerated,
             mfgDate: data.mfgDate,

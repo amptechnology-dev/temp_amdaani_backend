@@ -74,6 +74,7 @@ export const updateStore = {
     registrationNo: yup.string().trim().nullable(),
     contactNo: yup.string().trim(),
     email: yup.string().trim().lowercase().email(),
+    removeWatermarkImage: yup.boolean(),
     address: yup
       .object()
       .transform((value, originalValue) => {
@@ -140,6 +141,7 @@ export const updateStore = {
           .string()
           .trim()
           .oneOf(['diagonal', 'horizontal', 'vertical'], 'Invalid watermark orientation'),
+        watermarkType: yup.string().trim().oneOf(['text', 'image'], 'Invalid watermark type'),
       }),
   }),
 };

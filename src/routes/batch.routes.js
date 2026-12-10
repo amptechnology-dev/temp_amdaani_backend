@@ -13,6 +13,7 @@ router.get('/scan', requireBarcodeTracking, batchController.scanBarcode);
 router.get('/generate-barcode', requireBarcodeTracking, batchController.generateBarcode);
 
 // দুই mode-এই
+router.get('/generate-batch-no', batchController.generateBatchNo);
 router.get('/product/:productId/suggested', batchController.getSuggestedBatch);
 router.get('/product/:productId', batchController.getProductBatches);
 router.post('/bootstrap', batchController.bootstrapBatches);

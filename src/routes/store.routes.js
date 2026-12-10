@@ -14,6 +14,7 @@ router.route('/update-my-store').put(
   uploadImage.fields([
     { name: 'logo', maxCount: 1 },
     { name: 'signature', maxCount: 1 },
+    { name: 'watermarkImage', maxCount: 1 },
   ]),
   validate(storeSchema.updateStore),
   storeController.updateStore

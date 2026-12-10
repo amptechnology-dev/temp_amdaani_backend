@@ -44,7 +44,7 @@ const flattenForSet = (prefix, obj, out = {}) => {
 
 export const updateStore = async (storeId, data, files, session = null) => {
   let uploadedKeys = [];
-  let oldLogoUrl, oldSignatureUrl;
+  let oldLogoUrl, oldSignatureUrl, oldWatermarkUrl;
 
   try {
     const store = await Store.findById(storeId, {}, { session });
@@ -85,6 +85,9 @@ export const updateStore = async (storeId, data, files, session = null) => {
       ) {
         delete data.settings.watermarkOrientation;
       }
+      if (data.settings.watermarkType !== undefined && !['text', 'image'].includes(data.settings.watermarkType)) {
+        delete data.settings.watermarkType;
+      }
     }
 
     // file uploads
@@ -108,6 +111,37 @@ export const updateStore = async (storeId, data, files, session = null) => {
       data.signatureUrl = `${config.r2.publicEndpoint}/${signatureKey}`;
       uploadedKeys.push(signatureKey);
       oldSignatureUrl = store.signatureUrl;
+    }
+
+    // ✅ Watermark image upload / remove
+    const removeWatermark = data.removeWatermarkImage === true || data.removeWatermarkImage === 'true';
+    delete data.removeWatermarkImage;
+
+    if (files?.watermarkImage) {
+      const wmKey = await compressAndUpload(files.watermarkImage[0]?.buffer, {
+        isPublic: true,
+        height: 800,
+        width: 800,
+      });
+      data.watermarkImageUrl = `${config.r2.publicEndpoint}/${wmKey}`;
+      uploadedKeys.push(wmKey);
+      oldWatermarkUrl = store.watermarkImageUrl;
+    } else if (removeWatermark && store.watermarkImageUrl) {
+      data.watermarkImageUrl = '';
+      oldWatermarkUrl = store.watermarkImageUrl;
+    }
+
+    // Image type select kora hole image thaktei hobe
+    const finalWmType = data.settings?.watermarkType ?? store.settings?.watermarkType ?? 'text';
+    const finalWmImage = data.watermarkImageUrl !== undefined ? data.watermarkImageUrl : store.watermarkImageUrl;
+    if (finalWmType === 'image' && !finalWmImage) {
+      throw new ApiError(400, 'Watermark image is required', [
+        {
+          source: 'body',
+          field: 'watermarkImage',
+          message: 'Please upload a watermark image or switch to text watermark',
+        },
+      ]);
     }
 
     // enforce write-once fields
@@ -140,6 +174,10 @@ export const updateStore = async (storeId, data, files, session = null) => {
     }
     if (oldSignatureUrl) {
       await deleteFileFromR2(true, oldSignatureUrl.split(`${config.r2.publicEndpoint}/`)[1]);
+    }
+
+    if (oldWatermarkUrl) {
+      await deleteFileFromR2(true, oldWatermarkUrl.split(`${config.r2.publicEndpoint}/`)[1]);
     }
 
     return updatedStore;

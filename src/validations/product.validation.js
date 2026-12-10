@@ -63,6 +63,19 @@ export const createProductSchema = {
     weight: yup.number().typeError('Weight must be a number').min(0, 'Weight cannot be negative'),
     tags: yup.array().of(yup.string().trim().max(50)),
     status: yup.string().oneOf(statusEnum, 'Invalid status').default('active'),
+    barcode: yup.string().trim().max(64).nullable(),
+    barcodeGenerated: yup.boolean().nullable(),
+    batchNo: yup
+      .string()
+      .trim()
+      .max(50)
+      .nullable()
+      .matches(/[A-Za-z0-9]/, {
+        message: 'Batch number must contain at least one letter or digit',
+        excludeEmptyString: true,
+      }),
+    mfgDate: yup.date().nullable().typeError('Invalid manufacture date'),
+    expiryDate: yup.date().nullable().typeError('Invalid expiry date'),
   }),
 };
 
@@ -121,12 +134,19 @@ export const updateProductSchema = {
       status: yup.string().oneOf(statusEnum, 'Invalid status'),
       barcode: yup.string().trim().max(64).nullable(),
       barcodeGenerated: yup.boolean().nullable(),
-      batchNo: yup.string().trim().max(50).nullable(),
+      batchNo: yup
+        .string()
+        .trim()
+        .max(50)
+        .nullable()
+        .matches(/[A-Za-z0-9]/, {
+          message: 'Batch number must contain at least one letter or digit',
+          excludeEmptyString: true,
+        }),
       mfgDate: yup.date().nullable().typeError('Invalid manufacture date'),
       expiryDate: yup.date().nullable().typeError('Invalid expiry date'),
       barcode: yup.string().trim().max(64).nullable(),
       barcodeGenerated: yup.boolean().nullable(),
-      batchNo: yup.string().trim().max(50).nullable(),
       mfgDate: yup.date().nullable().typeError('Invalid manufacture date'),
       expiryDate: yup.date().nullable().typeError('Invalid expiry date'),
     })
@@ -158,6 +178,15 @@ export const adjustStockSchema = {
 
     batchId: yup.string().nullable(),
     newBatch: yup.boolean().nullable(),
+    batchNo: yup
+      .string()
+      .trim()
+      .max(50)
+      .nullable()
+      .matches(/[A-Za-z0-9]/, {
+        message: 'Batch number must contain at least one letter or digit',
+        excludeEmptyString: true,
+      }),
     barcode: yup.string().trim().max(64).nullable(),
     barcodeGenerated: yup.boolean().nullable(),
     mfgDate: yup.date().nullable().typeError('Invalid manufacture date'),

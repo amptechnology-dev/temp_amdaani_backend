@@ -59,6 +59,11 @@ const storeSchema = new mongoose.Schema(
         enum: ['diagonal', 'horizontal', 'vertical'],
         default: 'diagonal',
       },
+      watermarkType: {
+        type: String,
+        enum: ['text', 'image'],
+        default: 'text',
+      },
     },
     currentSubscription: {
       type: mongoose.SchemaTypes.ObjectId,
@@ -89,6 +94,7 @@ const storeSchema = new mongoose.Schema(
     },
     logoUrl: String,
     signatureUrl: String,
+    watermarkImageUrl: { type: String, default: '' },
     isActive: { type: Boolean, default: true },
   },
   {

@@ -14,6 +14,13 @@ export const generateBarcode = expressAsyncHandler(async (req, res) => {
   return new ApiResponse(200, { barcode }, 'Barcode generated').send(res);
 });
 
+export const generateBatchNo = expressAsyncHandler(async (req, res) => {
+  const { productId } = req.query;
+  const pid = productId && mongoose.isValidObjectId(productId) ? productId : null;
+  const batchNo = await batchService.generateBatchNo(req.user.store, pid);
+  return new ApiResponse(200, { batchNo }, 'Batch number generated').send(res);
+});
+
 export const getProductBatches = expressAsyncHandler(async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.productId)) throw new ApiError(400, 'Invalid product id.');
   const batches = await batchService.getBatchesForProduct(req.user.store, req.params.productId, {

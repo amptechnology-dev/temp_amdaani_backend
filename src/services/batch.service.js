@@ -13,6 +13,19 @@ const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 const ymd = (d) => new Date(d).toISOString().slice(0, 10);
 const escapeRegex = (s = '') => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+const BATCH_NO_RX = /[A-Za-z0-9]/;
+export const assertBatchNoFormat = (batchNo, label = 'Item') => {
+  if (batchNo && !BATCH_NO_RX.test(batchNo)) {
+    throw new ApiError(400, 'Invalid batch number', [
+      {
+        source: 'body',
+        field: 'batchNo',
+        message: `${label}: batch number must contain at least one letter (A-Z) or digit (0-9)`,
+      },
+    ]);
+  }
+};
+
 export const startOfToday = () => {
   const d = new Date();
   d.setHours(0, 0, 0, 0);
@@ -80,17 +93,36 @@ export const assertBarcodesFree = async (storeId, codes, excludeProductId = null
   }
 };
 
-export const generateBatchNo = async (storeId, productId, session = null) => {
+// productId na thakle (notun product, ekhono save hoy ni) → store-wide unique check
+export const generateBatchNo = async (storeId, productId = null, session = null) => {
   const d = new Date();
   const stamp =
     String(d.getFullYear()).slice(2) + String(d.getMonth() + 1).padStart(2, '0') + String(d.getDate()).padStart(2, '0');
   for (let i = 0; i < 10; i++) {
     const no = `B${stamp}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
-    const taken = await ProductBatch.exists({ store: storeId, product: productId, batchNo: no }).session(session);
+    const q = { store: storeId, batchNo: no };
+    if (productId) q.product = productId;
+    const taken = await ProductBatch.exists(q).session(session);
     if (!taken) return no;
   }
   throw new ApiError(500, 'Could not generate batch number, please try again');
 };
+
+// same product-e same batch no already thakle error
+export const assertBatchNoFree = async (storeId, productId, batchNo, excludeId = null, session = null) => {
+  const q = { store: storeId, product: productId, batchNo };
+  if (excludeId) q._id = { $ne: excludeId };
+  if (await ProductBatch.exists(q).session(session)) {
+    throw new ApiError(409, 'Batch number already exists', [
+      { source: 'body', field: 'batchNo', message: `Batch number ${batchNo} already exists for this product` },
+    ]);
+  }
+};
+
+export const batchNoRequired = (label = 'Item') =>
+  new ApiError(400, 'Batch number is required', [
+    { source: 'body', field: 'batchNo', message: `${label}: please enter or generate a batch number` },
+  ]);
 
 /* ───────────────────────── BATCH QUERIES ───────────────────────── */
 
@@ -164,11 +196,9 @@ export const applyBatchesForPurchase = async (purchase, session = null) => {
     const expiryDate = item.expiryDate || null;
     assertValidDates(mfgDate, expiryDate, item.name);
 
-    // Generate বাটনের barcode → barcode-ই batch no। নাহলে আগের batch no (edit), তাও না থাকলে নতুন auto
-    const batchNo =
-      item.barcodeAsBatch && barcode
-        ? barcode
-        : clean(item.batchNo) || (await generateBatchNo(purchase.store, item.product, session));
+    const batchNo = clean(item.batchNo) || (item.barcodeAsBatch && barcode ? barcode : '');
+    if (!batchNo) throw batchNoRequired(item.name);
+    assertBatchNoFormat(batchNo, item.name);
     if (clean(item.batchNo) !== batchNo) {
       item.batchNo = batchNo; // purchase-এ save থাকবে, যাতে edit/cancel-এ reverse হয়
       batchNoAssigned = true;
@@ -328,16 +358,17 @@ export const restoreBatchesForSale = async (invoice, session = null) => {
 
 /* ───────────────────────── PRODUCT FORM / MANUAL ADJUST ───────────────────────── */
 
-// Opening stock batch (product add/edit form). Creates only when quantityDelta > 0.
-// Opening stock batch। Opening stock > 0 হলেই batch তৈরি হয়, নাহলে কিছুই হয় না।
 export const upsertOpeningBatch = async (
   { store, product, batchNo, mfgDate, expiryDate, quantityDelta = 0, rate = 0 },
   session = null
 ) => {
+  const no = clean(batchNo);
+  assertBatchNoFormat(no);
   const existing = await ProductBatch.findOne({ store, product, isOpening: true }).session(session);
 
   if (!existing) {
-    // এখনো কোনো batch-এ নেই এমন stock = product stock − সব batch-এর যোগফল
+    if (!no) return null; // batch no nei → kichu banabo na (auto generate NA)
+
     const prod = await Product.findById(product).select('currentStock').session(session).lean();
     const agg = await ProductBatch.aggregate([
       { $match: { store: oid(store), product: oid(product) } },
@@ -346,14 +377,14 @@ export const upsertOpeningBatch = async (
     const unbatched = Math.max(Number(prod?.currentStock || 0) - Number(agg[0]?.qty || 0), 0);
     const qty = Math.max(unbatched, Number(quantityDelta) > 0 ? Number(quantityDelta) : 0);
 
-    if (qty <= 0) return null; // opening stock নেই → batch number নেই
+    await assertBatchNoFree(store, product, no, null, session);
 
     const [b] = await ProductBatch.create(
       [
         {
           store,
           product,
-          batchNo: clean(batchNo) || (await generateBatchNo(store, product, session)),
+          batchNo: no,
           mfgDate: mfgDate || null,
           expiryDate: expiryDate || null,
           quantity: qty,
@@ -367,7 +398,10 @@ export const upsertOpeningBatch = async (
   }
 
   const $set = {};
-  if (clean(batchNo)) $set.batchNo = clean(batchNo);
+  if (no && no !== existing.batchNo) {
+    await assertBatchNoFree(store, product, no, existing._id, session);
+    $set.batchNo = no;
+  }
   if (mfgDate !== undefined) $set.mfgDate = mfgDate || null;
   if (expiryDate !== undefined) $set.expiryDate = expiryDate || null;
   if (rate) $set.purchaseRate = round2(rate);
@@ -393,10 +427,9 @@ export const adjustBatchQuantity = async ({ store, product, batchId, delta }, se
   if (!updated) throw new ApiError(400, 'Batch not found or insufficient batch stock for this adjustment');
 };
 
-// Stock adjust-এর সময় নতুন batch বানিয়ে তাতে qty add করা
-// barcodeGenerated = true → barcode-ই batch no, নাহলে auto-generate
+// Stock adjust-এর সময় নতুন batch: batch no user dibe (manual / generate). Fallback: generated barcode
 export const addStockToNewBatch = async (
-  { store, product, barcode, barcodeGenerated, mfgDate, expiryDate, quantity, rate = 0 },
+  { store, product, batchNo: typedBatchNo, barcode, barcodeGenerated, mfgDate, expiryDate, quantity, rate = 0 },
   session = null
 ) => {
   const mode = await getBatchMode(store, session);
@@ -411,18 +444,20 @@ export const addStockToNewBatch = async (
     ]);
   }
 
-  if (code) {
-    await assertBarcodesFree(store, [code], product, session);
-    await Product.updateOne({ _id: product, store }, { $addToSet: { barcodes: code } }, { session });
-  }
-
-  const batchNo = barcodeGenerated && code ? code : await generateBatchNo(store, product, session);
+  const batchNo = clean(typedBatchNo) || (barcodeGenerated && code ? code : '');
+  if (!batchNo) throw batchNoRequired('Item');
+  assertBatchNoFormat(batchNo);
 
   const exists = await ProductBatch.exists({ store, product, batchNo }).session(session);
   if (exists) {
     throw new ApiError(409, 'This batch already exists', [
-      { source: 'body', field: 'batchId', message: 'This batch already exists, please select it from the list' },
+      { source: 'body', field: 'batchNo', message: 'This batch already exists, please select it from the list' },
     ]);
+  }
+
+  if (code) {
+    await assertBarcodesFree(store, [code], product, session);
+    await Product.updateOne({ _id: product, store }, { $addToSet: { barcodes: code } }, { session });
   }
 
   const [batch] = await ProductBatch.create(

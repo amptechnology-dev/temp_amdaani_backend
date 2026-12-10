@@ -11,6 +11,7 @@ const storeSchema = new mongoose.Schema(
     panNumber: { type: String, trim: true, uppercase: true },
     registrationNo: { type: String, trim: true },
     contactNo: { type: String, trim: true },
+    alternativeContactNo: { type: String, trim: true, default: '' },
     email: { type: String, trim: true, lowercase: true },
     registeredFinancialYear: {
       type: String,

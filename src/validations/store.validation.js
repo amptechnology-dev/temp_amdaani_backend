@@ -11,6 +11,10 @@ export const createStore = {
     panNumber: yup.string().trim().uppercase(),
     registrationNo: yup.string().trim(),
     contactNo: yup.string().trim(),
+    alternativeContactNo: yup
+      .string()
+      .trim()
+      .matches(/^([6-9]\d{9})?$/, 'Alternative number must be a valid 10-digit number'),
     email: yup.string().trim().lowercase().email().required(),
 
     // 🔥 referral code used during signup
@@ -73,6 +77,15 @@ export const updateStore = {
       .nullable(),
     registrationNo: yup.string().trim().nullable(),
     contactNo: yup.string().trim(),
+    alternativeContactNo: yup
+      .string()
+      .trim()
+      .matches(/^([6-9]\d{9})?$/, 'Alternative number must be a valid 10-digit number')
+      .test('not-same-as-contact', 'Alternative number cannot be same as phone number', function (value) {
+        const contact = this.parent.contactNo;
+        return !value || !contact || value !== contact;
+      })
+      .nullable(),
     email: yup.string().trim().lowercase().email(),
     removeWatermarkImage: yup.boolean(),
     address: yup

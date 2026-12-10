@@ -72,64 +72,7 @@ export const changeOrderStatus = {
   }),
 
   body: yup.object().shape({
-    status: yup.string().required('Status is required').oneOf(ORDER_STATUS, 'Invalid order status'),
-
-    // Required: Delivered By + Phone
-    deliveredBy: yup
-      .string()
-      .trim()
-      .when('status', {
-        is: 'delivered',
-        then: (schema) => schema.required('Delivered By is required'),
-        otherwise: (schema) => schema.strip(),
-      }),
-
-    deliveredByPhone: yup
-      .string()
-      .trim()
-      .when('status', {
-        is: 'delivered',
-        then: (schema) =>
-          schema.required('Phone number is required').matches(/^\d{10}$/, 'Enter a valid 10 digit phone number'),
-        otherwise: (schema) => schema.strip(),
-      }),
-
-    // Optional
-    challanNo: yup
-      .string()
-      .trim()
-      .when('status', {
-        is: 'delivered',
-        then: (schema) => schema.optional(),
-        otherwise: (schema) => schema.strip(),
-      }),
-
-    challanDate: yup
-      .date()
-      .nullable()
-      .when('status', {
-        is: 'delivered',
-        then: (schema) => schema.optional(),
-        otherwise: (schema) => schema.strip(),
-      }),
-
-    lorryNumber: yup
-      .string()
-      .trim()
-      .when('status', {
-        is: 'delivered',
-        then: (schema) => schema.optional(),
-        otherwise: (schema) => schema.strip(),
-      }),
-
-    deliveryAddress: yup
-      .string()
-      .trim()
-      .when('status', {
-        is: 'delivered',
-        then: (schema) => schema.optional(),
-        otherwise: (schema) => schema.strip(),
-      }),
+    status: yup.string().required('Status is required').oneOf(['approved'], 'Invalid order status'),
   }),
 };
 
@@ -142,4 +85,47 @@ export const createInvoiceFromOrder = {
   }),
 
   body: createInvoice.body,
+};
+
+export const deliverOrders = {
+  body: yup.object().shape({
+    deliveredBy: yup.string().trim().required('Delivered By is required'),
+
+    deliveredByPhone: yup
+      .string()
+      .trim()
+      .required('Phone number is required')
+      .matches(/^\d{10}$/, 'Enter a valid 10 digit phone number'),
+
+    // Vehicle number (backend naming: lorryNumber)
+    lorryNumber: yup.string().trim().nullable(),
+    challanNo: yup.string().trim().nullable(),
+    challanDate: yup.date().nullable().typeError('Invalid challan date'),
+    deliveryAddress: yup.string().trim().nullable(),
+
+    orders: yup
+      .array()
+      .of(
+        yup.object().shape({
+          order: yup
+            .string()
+            .required('Order ID is required')
+            .test('is-valid-order-id', 'Invalid Order ID', (v) => isValidObjectId(v)),
+          items: yup
+            .array()
+            .of(
+              yup.object().shape({
+                product: yup
+                  .string()
+                  .required('Product ID is required')
+                  .test('is-valid-product-id', 'Invalid Product ID', (v) => isValidObjectId(v)),
+                quantity: yup.number().required('Quantity is required').min(0, 'Quantity cannot be negative'),
+              })
+            )
+            .min(1, 'At least one item is required'),
+        })
+      )
+      .required('Orders are required')
+      .min(1, 'Select at least one order'),
+  }),
 };

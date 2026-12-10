@@ -20,6 +20,7 @@ router
   .put(validate(orderSchema.updateOrder), orderController.updateOrder);
 
 router.put('/status/:id', validate(orderSchema.changeOrderStatus), orderController.changeOrderStatus);
+router.post('/deliver', validate(orderSchema.deliverOrders), orderController.deliverOrders);
 router.post('/create-invoice/:orderId',validate(orderSchema.createInvoiceFromOrder), orderController.createInvoiceFromOrder);
 
 export default router;

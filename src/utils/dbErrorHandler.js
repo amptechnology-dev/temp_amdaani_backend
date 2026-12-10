@@ -5,7 +5,7 @@ export const handleDuplicateKeyError = (err, model) => {
     const resourceName = model?.modelName || 'Resource';
     const field = Object.keys(err.keyValue)[Object.keys(err.keyValue).length - 1];
     const message = `${resourceName} with same ${field} already exists.`;
-    throw new ApiError(400, 'Duplicate key', [{ source: 'body', field, message }]);
+    throw new ApiError(400, message, [{ source: 'body', field, message }]);
   }
   throw err;
 };

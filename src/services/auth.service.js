@@ -640,6 +640,31 @@ export const createAdditionalStore = async (userId, storeData, files) => {
       throw new ApiError(404, 'User not found');
     }
 
+    const contactNo = String(storeData.contactNo || '').trim();
+    const alternativeContactNo = String(storeData.alternativeContactNo || '').trim();
+
+    if (alternativeContactNo) {
+      if (!/^[6-9]\d{9}$/.test(alternativeContactNo)) {
+        throw new ApiError(400, 'Alternative number must be a valid 10-digit number', [
+          {
+            source: 'body',
+            field: 'alternativeContactNo',
+            message: 'Alternative number must be a valid 10-digit number',
+          },
+        ]);
+      }
+      if (alternativeContactNo === contactNo) {
+        throw new ApiError(400, 'Alternative number cannot be same as phone number', [
+          {
+            source: 'body',
+            field: 'alternativeContactNo',
+            message: 'Alternative number cannot be same as phone number',
+          },
+        ]);
+      }
+      storeData.alternativeContactNo = alternativeContactNo;
+    }
+
     let referredBy = null;
     let referrerStore = null;
 

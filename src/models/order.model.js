@@ -59,6 +59,20 @@ const orderItemSchema = new mongoose.Schema(
       default: 0,
     },
 
+    // Invoice-e jototuku jacche (invoice create hole set hoy)
+    invoicedQty: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+
+    // Ekhon porjonto jototuku deliver hoyeche
+    deliveredQty: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+
     total: {
       type: Number,
       required: true,
@@ -68,6 +82,25 @@ const orderItemSchema = new mongoose.Schema(
     _id: false,
   }
 );
+
+const deliverySchema = new mongoose.Schema({
+  deliveredAt: { type: Date, default: Date.now },
+  deliveredBy: { type: String, trim: true },
+  deliveredByPhone: { type: String, trim: true },
+  lorryNumber: { type: String, trim: true },
+  challanNo: { type: String, trim: true },
+  challanDate: { type: Date },
+  deliveryAddress: { type: String, trim: true },
+  items: [
+    {
+      product: { type: mongoose.Schema.Types.ObjectId, ref: 'Product' },
+      name: String,
+      unit: String,
+      quantity: { type: Number, required: true, min: 0 },
+      _id: false,
+    },
+  ],
+});
 
 const orderSchema = new mongoose.Schema(
   {
@@ -162,6 +195,7 @@ const orderSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
     },
+    deliveries: [deliverySchema],
   },
   {
     timestamps: true,

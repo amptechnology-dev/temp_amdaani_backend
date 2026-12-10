@@ -133,7 +133,7 @@ export const updateOrder = async (orderId, data) => {
     }
 
     // Invoice hoye gele / deliver hoye gele order edit kora jabe na
-    if (['invoiced', 'delivered'].includes(order.status)) {
+    if (['invoiced', 'partially_delivered', 'delivered'].includes(order.status)) {
       throw new ApiError(400, `Cannot edit an order that is already ${order.status}`);
     }
 
@@ -547,6 +547,7 @@ export const getOrderById = async (id) => {
         invoicedAt: 1,
         invoice: 1,
         isInvoiceCreated: 1,
+        deliveries: 1,
 
         items: 1,
         productDetails: 1,
@@ -579,52 +580,16 @@ export const changeOrderStatus = async (orderId, data, user) => {
 
     const { status } = data;
 
-    // "invoiced" kokhono manually set kora jabe na —
-    // sudhu approved order theke invoice create korle automatically hoy.
-    if (status === 'invoiced') {
-      throw new ApiError(
-        400,
-        'Status "invoiced" is set automatically when an invoice is created from an approved order'
-      );
-    }
-
-    const statusFlow = {
-      order_taken: ['approved'],
-      approved: [], // approved theke agaate hole invoice create korte hobe
-      invoiced: ['delivered'],
-      delivered: [],
-    };
-
-    if (!statusFlow[order.status]?.includes(status)) {
+    // Sudhu order_taken -> approved. Invoiced / delivery onno flow diye hoy.
+    if (!(order.status === 'order_taken' && status === 'approved')) {
       throw new ApiError(400, `Cannot change status from "${order.status}" to "${status}"`);
     }
 
-    order.status = status;
-
-    switch (status) {
-      case 'approved':
-        order.approvedBy = user._id;
-        order.approvedAt = new Date();
-        break;
-
-      case 'delivered':
-        // Required (validation e already check hoyeche)
-        order.deliveredBy = data.deliveredBy;
-        order.deliveredByPhone = data.deliveredByPhone;
-
-        // Optional
-        order.challanNo = data.challanNo || undefined;
-        order.lorryNumber = data.lorryNumber || undefined;
-        order.challanDate = data.challanDate || new Date();
-        order.deliveryAddress = data.deliveryAddress || order.customerAddress;
-
-        // Auto
-        order.actualDeliveryDate = new Date();
-        break;
-    }
+    order.status = 'approved';
+    order.approvedBy = user._id;
+    order.approvedAt = new Date();
 
     await order.save({ session });
-
     await session.commitTransaction();
 
     return order;
@@ -672,6 +637,18 @@ export const createInvoiceFromOrder = async (orderId, body, store, userId) => {
 
     const invoice = await createInvoice(invoiceData);
 
+    const invoicedMap = new Map();
+    (body.items || []).forEach((it) => {
+      const pid = String(it.product || it.productId || '');
+      if (!pid) return;
+      invoicedMap.set(pid, (invoicedMap.get(pid) || 0) + Number(it.quantity || 0));
+    });
+
+    order.items.forEach((it) => {
+      it.invoicedQty = invoicedMap.get(String(it.product)) || 0;
+      it.deliveredQty = 0;
+    });
+
     order.invoice = invoice._id;
     order.isInvoiceCreated = true;
     order.status = 'invoiced';
@@ -684,6 +661,116 @@ export const createInvoiceFromOrder = async (orderId, body, store, userId) => {
   } catch (err) {
     await session.abortTransaction();
     throw err;
+  } finally {
+    await session.endSession();
+  }
+};
+
+const DELIVERABLE_STATUS = ['invoiced', 'partially_delivered'];
+const round3 = (n) => Math.round(Number(n || 0) * 1000) / 1000;
+
+export const deliverOrders = async (data, user) => {
+  const session = await mongoose.startSession();
+
+  try {
+    session.startTransaction();
+
+    const deliveredAt = new Date();
+    const results = [];
+
+    for (const entry of data.orders) {
+      const order = await Order.findOne({ _id: entry.order, store: user.store }).session(session);
+
+      if (!order) {
+        throw new ApiError(404, 'Order not found');
+      }
+
+      if (!DELIVERABLE_STATUS.includes(order.status)) {
+        throw new ApiError(400, `Order #${order.orderNumber} is not ready for delivery`);
+      }
+
+      const deliveredItems = [];
+
+      for (const line of entry.items) {
+        const qty = round3(line.quantity);
+        if (!(qty > 0)) continue;
+
+        const item = order.items.find((i) => String(i.product) === String(line.product));
+        if (!item) {
+          throw new ApiError(404, `Product not found in order #${order.orderNumber}`);
+        }
+
+        const pending = round3(item.invoicedQty - item.deliveredQty);
+        if (qty > pending) {
+          throw new ApiError(400, `${item.name}: only ${pending} pending in order #${order.orderNumber}`);
+        }
+
+        item.deliveredQty = round3(item.deliveredQty + qty);
+        deliveredItems.push({
+          product: item.product,
+          name: item.name,
+          unit: item.unit,
+          quantity: qty,
+        });
+      }
+
+      if (!deliveredItems.length) continue;
+
+      // Invoice-e jegulo chilo segulo sob deliver hole "delivered", noile "partially_delivered"
+      const allDone = order.items.every((i) => i.invoicedQty <= 0 || i.deliveredQty >= i.invoicedQty);
+
+      order.status = allDone ? 'delivered' : 'partially_delivered';
+      if (allDone) order.actualDeliveryDate = deliveredAt;
+
+      // Latest delivery info order-er upore (listing / detail compatibility)
+      order.deliveredBy = data.deliveredBy;
+      order.deliveredByPhone = data.deliveredByPhone;
+      if (data.lorryNumber) order.lorryNumber = data.lorryNumber;
+      if (data.challanNo) order.challanNo = data.challanNo;
+      order.challanDate = data.challanDate || order.challanDate || deliveredAt;
+      if (data.deliveryAddress) order.deliveryAddress = data.deliveryAddress;
+
+      order.deliveries.push({
+        deliveredAt,
+        deliveredBy: data.deliveredBy,
+        deliveredByPhone: data.deliveredByPhone,
+        lorryNumber: data.lorryNumber || undefined,
+        challanNo: data.challanNo || undefined,
+        challanDate: data.challanDate || deliveredAt,
+        deliveryAddress: data.deliveryAddress || undefined,
+        items: deliveredItems,
+      });
+
+      await order.save({ session });
+
+      results.push({
+        _id: order._id,
+        orderNumber: order.orderNumber,
+        customerName: order.customerName,
+        status: order.status,
+        items: deliveredItems,
+      });
+    }
+
+    if (!results.length) {
+      throw new ApiError(400, 'Enter a delivery quantity for at least one item');
+    }
+
+    await session.commitTransaction();
+
+    return {
+      deliveredAt,
+      deliveredBy: data.deliveredBy,
+      deliveredByPhone: data.deliveredByPhone,
+      lorryNumber: data.lorryNumber || '',
+      challanNo: data.challanNo || '',
+      orders: results,
+    };
+  } catch (error) {
+    if (session.inTransaction()) {
+      await session.abortTransaction();
+    }
+    throw error;
   } finally {
     await session.endSession();
   }

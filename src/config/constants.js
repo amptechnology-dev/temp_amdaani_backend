@@ -17,4 +17,4 @@ export const StockTransactionType = {
   OPENINGSTOCK: 'OPENINGSTOCK',
 };
 
-export const ORDER_STATUS = ['order_taken', 'approved', 'invoiced', 'delivered'];
+export const ORDER_STATUS = ['order_taken', 'approved', 'invoiced', 'partially_delivered', 'delivered'];

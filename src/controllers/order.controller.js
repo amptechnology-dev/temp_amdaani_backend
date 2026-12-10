@@ -135,3 +135,9 @@ export const createInvoiceFromOrder = expressAsyncHandler(async (req, res) => {
     "Invoice created successfully"
   ).send(res);
 });
+
+export const deliverOrders = expressAsyncHandler(async (req, res) => {
+  const result = await orderService.deliverOrders(req.body, req.user);
+
+  return new ApiResponse(200, result, 'Delivery recorded successfully').send(res);
+});

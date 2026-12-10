@@ -6,6 +6,7 @@ import { ApiError } from '../utils/responseHandler.js';
 import { handleDuplicateKeyError } from '../utils/dbErrorHandler.js';
 import { createInvoice } from './invoice.service.js';
 import { assertSufficientStock } from './product.service.js';
+import { Invoice } from '../models/invoice.model.js';
 
 export const createOrder = async (body) => {
   const session = await mongoose.startSession();
@@ -508,6 +509,21 @@ export const getOrderById = async (id) => {
       },
     },
     {
+      $lookup: {
+        from: 'invoices',
+        localField: 'invoice',
+        foreignField: '_id',
+        as: 'invoiceDetails',
+        pipeline: [{ $project: { invoiceNumber: 1 } }],
+      },
+    },
+    {
+      $unwind: {
+        path: '$invoiceDetails',
+        preserveNullAndEmptyArrays: true,
+      },
+    },
+    {
       $unwind: {
         path: '$createdBy',
         preserveNullAndEmptyArrays: true,
@@ -548,6 +564,7 @@ export const getOrderById = async (id) => {
         invoice: 1,
         isInvoiceCreated: 1,
         deliveries: 1,
+        invoiceDetails: 1,
 
         items: 1,
         productDetails: 1,
@@ -669,6 +686,37 @@ export const createInvoiceFromOrder = async (orderId, body, store, userId) => {
 const DELIVERABLE_STATUS = ['invoiced', 'partially_delivered'];
 const round3 = (n) => Math.round(Number(n || 0) * 1000) / 1000;
 
+// Invoice-er batch line theke FIFO te batch bhag kore dey.
+// alreadyDelivered = ager delivery te jototuku chole geche (skip hobe)
+const allocateBatches = (invoiceItems, productId, alreadyDelivered, qty) => {
+  const lines = (invoiceItems || []).filter((i) => String(i.product) === String(productId));
+
+  let skip = Number(alreadyDelivered || 0);
+  let need = Number(qty || 0);
+  const merged = new Map();
+
+  for (const l of lines) {
+    let avail = Number(l.quantity || 0);
+
+    if (skip > 0) {
+      const s = Math.min(skip, avail);
+      skip = round3(skip - s);
+      avail = round3(avail - s);
+    }
+
+    if (avail <= 0 || need <= 0) continue;
+
+    const take = Math.min(avail, need);
+    need = round3(need - take);
+
+    const no = String(l.batchNo || '').trim();
+    if (!no) continue;
+    merged.set(no, round3((merged.get(no) || 0) + take));
+  }
+
+  return [...merged.entries()].map(([batchNo, quantity]) => ({ batchNo, quantity }));
+};
+
 export const deliverOrders = async (data, user) => {
   const session = await mongoose.startSession();
 
@@ -689,6 +737,11 @@ export const deliverOrders = async (data, user) => {
         throw new ApiError(400, `Order #${order.orderNumber} is not ready for delivery`);
       }
 
+      // Invoice number + batch line pete invoice ta load kora
+      const invoice = order.invoice
+        ? await Invoice.findById(order.invoice).select('invoiceNumber items').session(session).lean()
+        : null;
+
       const deliveredItems = [];
 
       for (const line of entry.items) {
@@ -705,24 +758,26 @@ export const deliverOrders = async (data, user) => {
           throw new ApiError(400, `${item.name}: only ${pending} pending in order #${order.orderNumber}`);
         }
 
+        // deliveredQty barar AGE batch allocate korte hobe
+        const batches = allocateBatches(invoice?.items, item.product, item.deliveredQty, qty);
+
         item.deliveredQty = round3(item.deliveredQty + qty);
         deliveredItems.push({
           product: item.product,
           name: item.name,
           unit: item.unit,
           quantity: qty,
+          batches,
         });
       }
 
       if (!deliveredItems.length) continue;
 
-      // Invoice-e jegulo chilo segulo sob deliver hole "delivered", noile "partially_delivered"
       const allDone = order.items.every((i) => i.invoicedQty <= 0 || i.deliveredQty >= i.invoicedQty);
 
       order.status = allDone ? 'delivered' : 'partially_delivered';
       if (allDone) order.actualDeliveryDate = deliveredAt;
 
-      // Latest delivery info order-er upore (listing / detail compatibility)
       order.deliveredBy = data.deliveredBy;
       order.deliveredByPhone = data.deliveredByPhone;
       if (data.lorryNumber) order.lorryNumber = data.lorryNumber;
@@ -738,6 +793,7 @@ export const deliverOrders = async (data, user) => {
         challanNo: data.challanNo || undefined,
         challanDate: data.challanDate || deliveredAt,
         deliveryAddress: data.deliveryAddress || undefined,
+        invoiceNumber: invoice?.invoiceNumber || undefined,
         items: deliveredItems,
       });
 
@@ -747,6 +803,7 @@ export const deliverOrders = async (data, user) => {
         _id: order._id,
         orderNumber: order.orderNumber,
         customerName: order.customerName,
+        invoiceNumber: invoice?.invoiceNumber || '',
         status: order.status,
         items: deliveredItems,
       });

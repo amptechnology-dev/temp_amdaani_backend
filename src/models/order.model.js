@@ -91,12 +91,20 @@ const deliverySchema = new mongoose.Schema({
   challanNo: { type: String, trim: true },
   challanDate: { type: Date },
   deliveryAddress: { type: String, trim: true },
+  invoiceNumber: { type: String, trim: true },
   items: [
     {
       product: { type: mongoose.Schema.Types.ObjectId, ref: 'Product' },
       name: String,
       unit: String,
       quantity: { type: Number, required: true, min: 0 },
+      batches: [
+        {
+          batchNo: String,
+          quantity: { type: Number, min: 0 },
+          _id: false,
+        },
+      ],
       _id: false,
     },
   ],

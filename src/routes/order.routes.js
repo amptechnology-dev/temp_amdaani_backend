@@ -21,6 +21,9 @@ router
 
 router.put('/status/:id', validate(orderSchema.changeOrderStatus), orderController.changeOrderStatus);
 router.post('/deliver', validate(orderSchema.deliverOrders), orderController.deliverOrders);
+router.get('/loading-sheet', orderController.getLoadingSheets);
+router.get('/loading-sheet/:id', orderController.getLoadingSheetById);
+router.post('/challan/:orderId/:deliveryId', orderController.getDeliveryChallan);
 router.post('/create-invoice/:orderId',validate(orderSchema.createInvoiceFromOrder), orderController.createInvoiceFromOrder);
 
 export default router;

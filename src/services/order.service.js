@@ -7,6 +7,10 @@ import { handleDuplicateKeyError } from '../utils/dbErrorHandler.js';
 import { createInvoice } from './invoice.service.js';
 import { assertSufficientStock } from './product.service.js';
 import { Invoice } from '../models/invoice.model.js';
+import { Challan } from '../models/challan.model.js';
+import { LoadingSheet } from '../models/loadingSheet.model.js';
+import { nextSequence } from '../models/docCounter.model.js';
+import { nextChallanNumber } from './challan.service.js';
 
 export const createOrder = async (body) => {
   const session = await mongoose.startSession();
@@ -621,66 +625,74 @@ export const changeOrderStatus = async (orderId, data, user) => {
 };
 
 export const createInvoiceFromOrder = async (orderId, body, store, userId) => {
-  const session = await mongoose.startSession();
+  // Atomic lock: double click / ২টা request একসাথে এলে duplicate invoice হবে না
+  const order = await Order.findOneAndUpdate(
+    { _id: orderId, store, status: 'approved', isInvoiceCreated: { $ne: true } },
+    { $set: { isInvoiceCreated: true } },
+    { new: true }
+  );
 
-  try {
-    session.startTransaction();
-
-    const order = await Order.findOne({
-      _id: orderId,
-      store,
-    }).session(session);
-
-    if (!order) {
-      throw new ApiError(404, 'Order not found');
-    }
-
-    if (order.isInvoiceCreated) {
-      throw new ApiError(400, 'Invoice already created');
-    }
-
-    if (order.status !== 'approved') {
-      throw new ApiError(400, 'Only approved orders can be converted into invoice');
-    }
-
-    const invoiceData = {
-      ...body,
-
-      store,
-      userId,
-
-      order: order._id,
-    };
-
-    const invoice = await createInvoice(invoiceData);
-
-    const invoicedMap = new Map();
-    (body.items || []).forEach((it) => {
-      const pid = String(it.product || it.productId || '');
-      if (!pid) return;
-      invoicedMap.set(pid, (invoicedMap.get(pid) || 0) + Number(it.quantity || 0));
-    });
-
-    order.items.forEach((it) => {
-      it.invoicedQty = invoicedMap.get(String(it.product)) || 0;
-      it.deliveredQty = 0;
-    });
-
-    order.invoice = invoice._id;
-    order.isInvoiceCreated = true;
-    order.status = 'invoiced';
-
-    await order.save({ session });
-
-    await session.commitTransaction();
-
-    return invoice;
-  } catch (err) {
-    await session.abortTransaction();
-    throw err;
-  } finally {
-    await session.endSession();
+  if (!order) {
+    const existing = await Order.findOne({ _id: orderId, store }).select('status isInvoiceCreated').lean();
+    if (!existing) throw new ApiError(404, 'Order not found');
+    if (existing.isInvoiceCreated) throw new ApiError(400, 'Invoice already created');
+    throw new ApiError(400, 'Only approved orders can be converted into invoice');
   }
+
+  let invoice;
+  try {
+    invoice = await createInvoice({ ...body, store, userId, order: order._id });
+  } catch (err) {
+    // invoice fail হলে lock খুলে দাও
+    await Order.updateOne({ _id: order._id }, { $set: { isInvoiceCreated: false } });
+    throw err;
+  }
+
+  // invoice.items-এ product id resolve হয়ে আছে (findOrCreateProduct)
+  const invoicedMap = new Map(); // pid -> { qty, line }
+  for (const it of invoice.items || []) {
+    if (!it.product) continue;
+    const pid = String(it.product);
+    const prev = invoicedMap.get(pid);
+    if (prev) prev.qty = round3(prev.qty + Number(it.quantity || 0));
+    else invoicedMap.set(pid, { qty: Number(it.quantity || 0), line: it });
+  }
+
+  const orderPids = new Set();
+  order.items.forEach((it) => {
+    const pid = String(it.product);
+    orderPids.add(pid);
+    it.invoicedQty = invoicedMap.get(pid)?.qty || 0;
+    it.deliveredQty = 0;
+  });
+
+  // Order-এ ছিল না, invoice-এর সময় add করা product (যেমন Mango)
+  for (const [pid, { qty, line }] of invoicedMap) {
+    if (orderPids.has(pid)) continue;
+    order.items.push({
+      product: line.product,
+      name: line.name,
+      hsn: line.hsn,
+      unit: line.unit,
+      productPrice: Number(line.sellingPrice || 0),
+      sellingPrice: Number(line.sellingPrice || 0),
+      gstRate: Number(line.gstRate || 0),
+      isTaxInclusive: Boolean(line.isTaxInclusive),
+      quantity: 0,
+      discount: 0,
+      invoicedQty: qty,
+      deliveredQty: 0,
+      total: 0,
+      addedInInvoice: true,
+    });
+  }
+
+  order.invoice = invoice._id;
+  order.isInvoiceCreated = true;
+  order.status = 'invoiced';
+  await order.save();
+
+  return invoice;
 };
 
 const DELIVERABLE_STATUS = ['invoiced', 'partially_delivered'];
@@ -724,20 +736,23 @@ export const deliverOrders = async (data, user) => {
     session.startTransaction();
 
     const deliveredAt = new Date();
+    const challanDate = data.challanDate ? new Date(data.challanDate) : deliveredAt;
+    const sheetId = new mongoose.Types.ObjectId();
+
+    // একটা order হলে user-এর দেওয়া challan no, multiple হলে প্রতিটার জন্য auto number
+    const manualChallanNo = data.orders.length === 1 && data.challanNo ? String(data.challanNo).trim() : '';
+
     const results = [];
 
     for (const entry of data.orders) {
       const order = await Order.findOne({ _id: entry.order, store: user.store }).session(session);
 
-      if (!order) {
-        throw new ApiError(404, 'Order not found');
-      }
+      if (!order) throw new ApiError(404, 'Order not found');
 
       if (!DELIVERABLE_STATUS.includes(order.status)) {
         throw new ApiError(400, `Order #${order.orderNumber} is not ready for delivery`);
       }
 
-      // Invoice number + batch line pete invoice ta load kora
       const invoice = order.invoice
         ? await Invoice.findById(order.invoice).select('invoiceNumber items').session(session).lean()
         : null;
@@ -758,7 +773,7 @@ export const deliverOrders = async (data, user) => {
           throw new ApiError(400, `${item.name}: only ${pending} pending in order #${order.orderNumber}`);
         }
 
-        // deliveredQty barar AGE batch allocate korte hobe
+        // deliveredQty বাড়ার আগে batch allocate করতে হবে
         const batches = allocateBatches(invoice?.items, item.product, item.deliveredQty, qty);
 
         item.deliveredQty = round3(item.deliveredQty + qty);
@@ -766,7 +781,9 @@ export const deliverOrders = async (data, user) => {
           product: item.product,
           name: item.name,
           unit: item.unit,
+          hsn: item.hsn,
           quantity: qty,
+          addedInInvoice: Boolean(item.addedInInvoice),
           batches,
         });
       }
@@ -781,19 +798,63 @@ export const deliverOrders = async (data, user) => {
       order.deliveredBy = data.deliveredBy;
       order.deliveredByPhone = data.deliveredByPhone;
       if (data.lorryNumber) order.lorryNumber = data.lorryNumber;
-      if (data.challanNo) order.challanNo = data.challanNo;
-      order.challanDate = data.challanDate || order.challanDate || deliveredAt;
       if (data.deliveryAddress) order.deliveryAddress = data.deliveryAddress;
 
+      // ---- Challan (প্রতি order-এ একটা) ----
+      const deliveryAddress = data.deliveryAddress || order.deliveryAddress || order.customerAddress || '';
+      const challanNumber = manualChallanNo || (await nextChallanNumber(order.store, session));
+      const deliveryId = new mongoose.Types.ObjectId();
+      const orderQty = round3(deliveredItems.reduce((s, i) => s + i.quantity, 0));
+
+      const [challan] = await Challan.create(
+        [
+          {
+            store: order.store,
+            userId: user._id,
+            challanNumber,
+            challanDate,
+            source: 'order',
+
+            invoice: order.invoice || undefined,
+            invoiceNumber: invoice?.invoiceNumber || '',
+            order: order._id,
+            orderNumber: order.orderNumber,
+            delivery: deliveryId,
+            loadingSheet: sheetId,
+
+            customer: order.customer,
+            customerName: order.customerName,
+            customerMobile: order.customerMobile,
+            customerAddress: order.customerAddress,
+            customerGstNumber: order.customerGstNumber,
+
+            deliveredBy: data.deliveredBy,
+            deliveredByPhone: data.deliveredByPhone,
+            lorryNumber: data.lorryNumber || undefined,
+            deliveryAddress: deliveryAddress || undefined,
+
+            items: deliveredItems,
+            totalQty: orderQty,
+          },
+        ],
+        { session }
+      );
+
+      order.challanNo = challanNumber;
+      order.challanDate = challanDate;
+
       order.deliveries.push({
+        _id: deliveryId,
         deliveredAt,
         deliveredBy: data.deliveredBy,
         deliveredByPhone: data.deliveredByPhone,
         lorryNumber: data.lorryNumber || undefined,
-        challanNo: data.challanNo || undefined,
-        challanDate: data.challanDate || deliveredAt,
-        deliveryAddress: data.deliveryAddress || undefined,
+        challanNo: challanNumber,
+        challanDate,
+        deliveryAddress: deliveryAddress || undefined,
         invoiceNumber: invoice?.invoiceNumber || undefined,
+        challan: challan._id,
+        loadingSheet: sheetId,
         items: deliveredItems,
       });
 
@@ -803,7 +864,11 @@ export const deliverOrders = async (data, user) => {
         _id: order._id,
         orderNumber: order.orderNumber,
         customerName: order.customerName,
+        customerMobile: order.customerMobile,
+        invoice: order.invoice || null,
         invoiceNumber: invoice?.invoiceNumber || '',
+        challan: challan._id,
+        challanNumber,
         status: order.status,
         items: deliveredItems,
       });
@@ -813,21 +878,196 @@ export const deliverOrders = async (data, user) => {
       throw new ApiError(400, 'Enter a delivery quantity for at least one item');
     }
 
+    // ---- Combined loading sheet (সব order মিলিয়ে একটা) ----
+    const sheetNumber = `LS-${await nextSequence(user.store, 'loadingSheet', session)}`;
+    const totalQty = round3(results.reduce((s, o) => s + o.items.reduce((a, i) => a + i.quantity, 0), 0));
+
+    await LoadingSheet.create(
+      [
+        {
+          _id: sheetId,
+          store: user.store,
+          userId: user._id,
+          sheetNumber,
+          deliveredAt,
+          deliveredBy: data.deliveredBy,
+          deliveredByPhone: data.deliveredByPhone,
+          lorryNumber: data.lorryNumber || undefined,
+          challanDate,
+          deliveryAddress: data.deliveryAddress || undefined,
+          orders: results.map((o) => ({
+            order: o._id,
+            orderNumber: o.orderNumber,
+            customerName: o.customerName,
+            customerMobile: o.customerMobile,
+            invoice: o.invoice || undefined,
+            invoiceNumber: o.invoiceNumber,
+            challan: o.challan,
+            challanNumber: o.challanNumber,
+            items: o.items,
+          })),
+          totalOrders: results.length,
+          totalQty,
+        },
+      ],
+      { session }
+    );
+
     await session.commitTransaction();
 
     return {
+      _id: sheetId,
+      sheetNumber,
       deliveredAt,
       deliveredBy: data.deliveredBy,
       deliveredByPhone: data.deliveredByPhone,
       lorryNumber: data.lorryNumber || '',
-      challanNo: data.challanNo || '',
+      totalQty,
       orders: results,
     };
   } catch (error) {
-    if (session.inTransaction()) {
-      await session.abortTransaction();
+    if (session.inTransaction()) await session.abortTransaction();
+    throw handleDuplicateKeyError(error) || error;
+  } finally {
+    await session.endSession();
+  }
+};
+
+const escapeRx = (s = '') => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * সব loading sheet (multi-order delivery একটা sheet হিসেবে)
+ */
+export const queryLoadingSheets = async ({ store, page = 1, limit = 20, search = '', userId = null }) => {
+  const p = Math.max(1, Number(page) || 1);
+  const l = Math.min(100, Math.max(1, Number(limit) || 20));
+
+  const match = { store: new mongoose.Types.ObjectId(String(store)) };
+  if (userId) match.userId = new mongoose.Types.ObjectId(String(userId));
+
+  const q = String(search || '')
+    .trim()
+    .slice(0, 50);
+  if (q) {
+    const rx = new RegExp(escapeRx(q), 'i');
+    match.$or = [
+      { sheetNumber: rx },
+      { deliveredBy: rx },
+      { lorryNumber: rx },
+      { 'orders.orderNumber': rx },
+      { 'orders.customerName': rx },
+      { 'orders.invoiceNumber': rx },
+      { 'orders.challanNumber': rx },
+    ];
+  }
+
+  const [docs, totalDocs] = await Promise.all([
+    LoadingSheet.find(match)
+      .sort({ deliveredAt: -1 })
+      .skip((p - 1) * l)
+      .limit(l)
+      .lean(),
+    LoadingSheet.countDocuments(match),
+  ]);
+
+  return { docs, totalDocs, page: p, limit: l, totalPages: Math.max(1, Math.ceil(totalDocs / l)) };
+};
+
+export const getLoadingSheetById = async (id, store) => {
+  if (!mongoose.Types.ObjectId.isValid(id)) throw new ApiError(400, 'Invalid loading sheet id!');
+  const sheet = await LoadingSheet.findOne({ _id: id, store }).lean();
+  if (!sheet) throw new ApiError(404, 'Loading sheet not found!');
+  return sheet;
+};
+
+/**
+ * Order-এর একটা delivery-র challan। আগে থাকলে সেটা দেবে,
+ * না থাকলে (পুরোনো delivery) নতুন বানিয়ে দেবে।
+ */
+export const getOrCreateDeliveryChallan = async (orderId, deliveryId, user) => {
+  if (!mongoose.Types.ObjectId.isValid(orderId) || !mongoose.Types.ObjectId.isValid(deliveryId)) {
+    throw new ApiError(400, 'Invalid order / delivery id!');
+  }
+
+  const session = await mongoose.startSession();
+
+  try {
+    session.startTransaction();
+
+    const order = await Order.findOne({ _id: orderId, store: user.store }).session(session);
+    if (!order) throw new ApiError(404, 'Order not found');
+
+    const d = order.deliveries.id(deliveryId);
+    if (!d) throw new ApiError(404, 'Delivery not found');
+
+    if (d.challan) {
+      const existing = await Challan.findById(d.challan).session(session).lean();
+      if (existing) {
+        await session.commitTransaction();
+        return existing;
+      }
     }
-    throw error;
+
+    // পুরোনো delivery-র challanNo free থাকলে সেটাই, না হলে auto
+    let challanNumber = String(d.challanNo || '').trim();
+    if (challanNumber) {
+      const taken = await Challan.exists({ store: order.store, challanNumber }).session(session);
+      if (taken) challanNumber = '';
+    }
+    if (!challanNumber) challanNumber = await nextChallanNumber(order.store, session);
+
+    const items = (d.items || []).map((it) => {
+      const oi = order.items.find((x) => String(x.product) === String(it.product));
+      return {
+        product: it.product,
+        name: it.name,
+        unit: it.unit,
+        hsn: it.hsn || oi?.hsn,
+        quantity: it.quantity,
+        addedInInvoice: Boolean(it.addedInInvoice || oi?.addedInInvoice),
+        batches: it.batches || [],
+      };
+    });
+
+    const [challan] = await Challan.create(
+      [
+        {
+          store: order.store,
+          userId: user._id,
+          challanNumber,
+          challanDate: d.challanDate || d.deliveredAt || new Date(),
+          source: 'order',
+          invoice: order.invoice || undefined,
+          invoiceNumber: d.invoiceNumber || '',
+          order: order._id,
+          orderNumber: order.orderNumber,
+          delivery: d._id,
+          loadingSheet: d.loadingSheet || undefined,
+          customer: order.customer,
+          customerName: order.customerName,
+          customerMobile: order.customerMobile,
+          customerAddress: order.customerAddress,
+          customerGstNumber: order.customerGstNumber,
+          deliveredBy: d.deliveredBy,
+          deliveredByPhone: d.deliveredByPhone,
+          lorryNumber: d.lorryNumber || undefined,
+          deliveryAddress: d.deliveryAddress || order.deliveryAddress || order.customerAddress || undefined,
+          items,
+          totalQty: round3(items.reduce((s, i) => s + Number(i.quantity || 0), 0)),
+        },
+      ],
+      { session }
+    );
+
+    d.challan = challan._id;
+    d.challanNo = challanNumber;
+    await order.save({ session });
+
+    await session.commitTransaction();
+    return challan.toObject();
+  } catch (error) {
+    if (session.inTransaction()) await session.abortTransaction();
+    throw handleDuplicateKeyError(error) || error;
   } finally {
     await session.endSession();
   }

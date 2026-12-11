@@ -51,7 +51,7 @@ const orderItemSchema = new mongoose.Schema(
     quantity: {
       type: Number,
       required: true,
-      min: 1,
+      min: 0, // invoice-এ add করা product-এর order qty 0 থাকে
     },
 
     discount: {
@@ -77,6 +77,10 @@ const orderItemSchema = new mongoose.Schema(
       type: Number,
       required: true,
     },
+    addedInInvoice: {
+      type: Boolean,
+      default: false,
+    },
   },
   {
     _id: false,
@@ -92,12 +96,16 @@ const deliverySchema = new mongoose.Schema({
   challanDate: { type: Date },
   deliveryAddress: { type: String, trim: true },
   invoiceNumber: { type: String, trim: true },
+  challan: { type: mongoose.Schema.Types.ObjectId, ref: 'Challan' },
+  loadingSheet: { type: mongoose.Schema.Types.ObjectId, ref: 'LoadingSheet' },
   items: [
     {
       product: { type: mongoose.Schema.Types.ObjectId, ref: 'Product' },
       name: String,
       unit: String,
+      hsn: String,
       quantity: { type: Number, required: true, min: 0 },
+      addedInInvoice: { type: Boolean, default: false },
       batches: [
         {
           batchNo: String,

@@ -122,22 +122,37 @@ export const changeOrderStatus = expressAsyncHandler(async (req, res) => {
 });
 
 export const createInvoiceFromOrder = expressAsyncHandler(async (req, res) => {
-  const invoice = await orderService.createInvoiceFromOrder(
-    req.params.orderId,
-    req.body,
-    req.user.store,
-    req.user._id
-  );
+  const invoice = await orderService.createInvoiceFromOrder(req.params.orderId, req.body, req.user.store, req.user._id);
 
-  return new ApiResponse(
-    201,
-    invoice,
-    "Invoice created successfully"
-  ).send(res);
+  return new ApiResponse(201, invoice, 'Invoice created successfully').send(res);
 });
 
 export const deliverOrders = expressAsyncHandler(async (req, res) => {
   const result = await orderService.deliverOrders(req.body, req.user);
 
   return new ApiResponse(200, result, 'Delivery recorded successfully').send(res);
+});
+
+export const getLoadingSheets = expressAsyncHandler(async (req, res) => {
+  const isStaff = req.user?.role?.name === roles.STAFF;
+
+  const data = await orderService.queryLoadingSheets({
+    store: req.user.store,
+    page: req.query.page,
+    limit: req.query.limit,
+    search: req.query.search,
+    userId: isStaff ? req.user._id : null, 
+  });
+
+  return new ApiResponse(200, data, 'Loading sheets fetched successfully').send(res);
+});
+
+export const getLoadingSheetById = expressAsyncHandler(async (req, res) => {
+  const sheet = await orderService.getLoadingSheetById(req.params.id, req.user.store);
+  return new ApiResponse(200, sheet, 'Loading sheet fetched successfully').send(res);
+});
+
+export const getDeliveryChallan = expressAsyncHandler(async (req, res) => {
+  const challan = await orderService.getOrCreateDeliveryChallan(req.params.orderId, req.params.deliveryId, req.user);
+  return new ApiResponse(200, challan, 'Challan fetched successfully').send(res);
 });

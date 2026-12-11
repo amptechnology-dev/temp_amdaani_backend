@@ -67,5 +67,7 @@ import dashboardRoutes from './dashboard.routes.js';
 router.use('/dashboard', dashboardRoutes);
 import batchRoutes from './batch.routes.js';
 router.use('/batch', batchRoutes);
+import challanRoute from './challan.route.js';
+router.use('/challan', challanRoute);
 
 export default router;

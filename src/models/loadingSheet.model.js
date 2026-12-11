@@ -33,6 +33,7 @@ const loadingSheetSchema = new mongoose.Schema(
     store: { type: mongoose.Schema.Types.ObjectId, ref: 'Store', required: true, index: true },
     userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
     sheetNumber: { type: String, required: true },
+    source: { type: String, enum: ['order', 'invoice'], default: 'order' },
     deliveredAt: { type: Date, default: Date.now },
     deliveredBy: String,
     deliveredByPhone: String,

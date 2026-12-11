@@ -5,6 +5,7 @@ import { Order } from '../models/order.model.js';
 import { nextSequence } from '../models/docCounter.model.js';
 import { ApiError } from '../utils/responseHandler.js';
 import { handleDuplicateKeyError } from '../utils/dbErrorHandler.js';
+import { LoadingSheet } from '../models/loadingSheet.model.js';
 
 const round3 = (n) => Math.round(Number(n || 0) * 1000) / 1000;
 const escapeRx = (s = '') => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -16,7 +17,11 @@ export const nextChallanNumber = async (store, session = null) => {
 
 // Product id থাকলে সেটাই key, না থাকলে name
 const lineKey = (l) =>
-  l?.product ? String(l.product) : `name:${String(l?.name || '').trim().toLowerCase()}`;
+  l?.product
+    ? String(l.product)
+    : `name:${String(l?.name || '')
+        .trim()
+        .toLowerCase()}`;
 
 // Invoice line থেকে FIFO-তে batch ভাগ (আগের challan-এর qty skip করে)
 const splitBatches = (lines, alreadyQty, qty) => {
@@ -95,7 +100,9 @@ export const getInvoiceChallanInfo = async (invoiceId, store) => {
   }
 
   const invoice = await Invoice.findOne({ _id: invoiceId, store })
-    .select('invoiceNumber invoiceDate status customer customerName customerMobile customerAddress customerGstNumber items')
+    .select(
+      'invoiceNumber invoiceDate status customer customerName customerMobile customerAddress customerGstNumber items'
+    )
     .lean();
 
   if (!invoice) throw new ApiError(404, 'Invoice not found!');
@@ -121,9 +128,6 @@ export const getInvoiceChallanInfo = async (invoiceId, store) => {
   };
 };
 
-/**
- * Invoice থেকে challan তৈরি (pending qty পর্যন্ত, partial challan-ও হবে)
- */
 export const createChallanFromInvoice = async (invoiceId, data, user) => {
   if (!mongoose.Types.ObjectId.isValid(invoiceId)) {
     throw new ApiError(400, 'Invalid invoice id!');
@@ -140,7 +144,7 @@ export const createChallanFromInvoice = async (invoiceId, data, user) => {
       throw new ApiError(400, 'Cannot create challan for a cancelled invoice.');
     }
 
-    // Order থেকে বানানো invoice হলে delivery Orders page থেকে হবে (deliveredQty sync থাকবে)
+    // Order থেকে বানানো invoice হলে delivery Orders page থেকে হবে
     const linkedOrder = await Order.findOne({ invoice: invoice._id, store: user.store })
       .select('orderNumber')
       .session(session)
@@ -155,7 +159,7 @@ export const createChallanFromInvoice = async (invoiceId, data, user) => {
     const { items: groups } = await buildInvoicePending(invoice, session);
 
     const reqMap = new Map((data.items || []).map((i) => [String(i.key), round3(i.quantity)]));
-    const useAll = !(data.items || []).length; // items না পাঠালে সব pending
+    const useAll = !(data.items || []).length;
 
     const items = [];
     for (const g of groups) {
@@ -180,6 +184,12 @@ export const createChallanFromInvoice = async (invoiceId, data, user) => {
       throw new ApiError(400, 'Nothing pending to deliver for this invoice.');
     }
 
+    const now = new Date();
+    const challanDate = data.challanDate ? new Date(data.challanDate) : now;
+    const deliveryAddress = data.deliveryAddress || invoice.customerAddress || undefined;
+    const totalQty = round3(items.reduce((s, i) => s + i.quantity, 0));
+    const sheetId = new mongoose.Types.ObjectId();
+
     const challanNumber = String(data.challanNo || '').trim() || (await nextChallanNumber(invoice.store, session));
 
     const [challan] = await Challan.create(
@@ -188,11 +198,12 @@ export const createChallanFromInvoice = async (invoiceId, data, user) => {
           store: invoice.store,
           userId: user._id,
           challanNumber,
-          challanDate: data.challanDate ? new Date(data.challanDate) : new Date(),
+          challanDate,
           source: 'invoice',
 
           invoice: invoice._id,
           invoiceNumber: invoice.invoiceNumber,
+          loadingSheet: sheetId,
 
           customer: invoice.customer || undefined,
           customerName: invoice.customerName,
@@ -203,18 +214,53 @@ export const createChallanFromInvoice = async (invoiceId, data, user) => {
           deliveredBy: data.deliveredBy,
           deliveredByPhone: data.deliveredByPhone,
           lorryNumber: data.lorryNumber || undefined,
-          deliveryAddress: data.deliveryAddress || invoice.customerAddress || undefined,
+          deliveryAddress,
           remarks: data.remarks || undefined,
 
           items,
-          totalQty: round3(items.reduce((s, i) => s + i.quantity, 0)),
+          totalQty,
+        },
+      ],
+      { session }
+    );
+
+    // ---- Invoice-এর loading sheet (order-এর মতোই) ----
+    const sheetNumber = `LS-${await nextSequence(invoice.store, 'loadingSheet', session)}`;
+
+    await LoadingSheet.create(
+      [
+        {
+          _id: sheetId,
+          store: invoice.store,
+          userId: user._id,
+          source: 'invoice',
+          sheetNumber,
+          deliveredAt: now,
+          deliveredBy: data.deliveredBy,
+          deliveredByPhone: data.deliveredByPhone,
+          lorryNumber: data.lorryNumber || undefined,
+          challanDate,
+          deliveryAddress,
+          orders: [
+            {
+              invoice: invoice._id,
+              invoiceNumber: invoice.invoiceNumber,
+              customerName: invoice.customerName,
+              customerMobile: invoice.customerMobile,
+              challan: challan._id,
+              challanNumber,
+              items,
+            },
+          ],
+          totalOrders: 1,
+          totalQty,
         },
       ],
       { session }
     );
 
     await session.commitTransaction();
-    return challan.toObject();
+    return { ...challan.toObject(), sheetNumber };
   } catch (error) {
     if (session.inTransaction()) await session.abortTransaction();
     throw handleDuplicateKeyError(error) || error;
@@ -238,7 +284,9 @@ export const queryChallans = async ({ store, page = 1, limit = 20, search = '', 
   if (source) match.source = source;
   if (userId) match.userId = new mongoose.Types.ObjectId(String(userId));
 
-  const q = String(search || '').trim().slice(0, 50);
+  const q = String(search || '')
+    .trim()
+    .slice(0, 50);
   if (q) {
     const rx = new RegExp(escapeRx(q), 'i');
     match.$or = [
@@ -252,7 +300,11 @@ export const queryChallans = async ({ store, page = 1, limit = 20, search = '', 
   }
 
   const [docs, totalDocs] = await Promise.all([
-    Challan.find(match).sort({ createdAt: -1 }).skip((p - 1) * l).limit(l).lean(),
+    Challan.find(match)
+      .sort({ createdAt: -1 })
+      .skip((p - 1) * l)
+      .limit(l)
+      .lean(),
     Challan.countDocuments(match),
   ]);
 

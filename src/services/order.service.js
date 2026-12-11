@@ -518,7 +518,25 @@ export const getOrderById = async (id) => {
         localField: 'invoice',
         foreignField: '_id',
         as: 'invoiceDetails',
-        pipeline: [{ $project: { invoiceNumber: 1 } }],
+        pipeline: [
+          {
+            $project: {
+              invoiceNumber: 1,
+              items: {
+                $map: {
+                  input: { $ifNull: ['$items', []] },
+                  as: 'it',
+                  in: {
+                    product: '$$it.product',
+                    name: '$$it.name',
+                    quantity: '$$it.quantity',
+                    batchNo: '$$it.batchNo',
+                  },
+                },
+              },
+            },
+          },
+        ],
       },
     },
     {

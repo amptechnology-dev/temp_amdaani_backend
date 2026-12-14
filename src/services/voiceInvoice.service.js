@@ -122,14 +122,14 @@ export const buildVoiceDraft = async (storeId, text) => {
     if (!p) {
       unresolved.push(
         options.length
-          ? `${row.spoken}: কোনটি? ${options.join(', ')}`
-          : `${row.spoken}: প্রোডাক্ট পাওয়া যায়নি`
+          ? `${row.spoken}: Which product ? ${options.join(', ')}`
+          : `${row.spoken}: Product not found`
       );
       continue;
     }
 
     if (!(qty > 0)) {
-      unresolved.push(`${p.name}: পরিমাণ বলুন`);
+      unresolved.push(`${p.name}: Please enter quantity`);
       continue;
     }
 
@@ -170,7 +170,7 @@ export const buildVoiceDraft = async (storeId, text) => {
     : grandTotal;
 
   if (paid < grandTotal && !ai.customerName && !ai.customerMobile) {
-    unresolved.push('বাকি রাখতে হলে customer-এর নাম বলুন');
+    unresolved.push('For outstanding enter customer name');
   }
 
   const invoiceNumber = await nextInvoiceNumber(store);

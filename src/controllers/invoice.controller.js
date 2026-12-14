@@ -13,6 +13,7 @@ import { roles } from '../config/roles.js';
 import {Invoice} from "../models/invoice.model.js";
 import {Purchase} from "../models/purchase.model.js"
 import { parseTimestampRange } from '../utils/dateRange.js';
+import { buildVoiceDraft } from '../services/voiceInvoice.service.js';
 
 export const createInvoice = expressAsyncHandler(async (req, res) => {
   req.body.store = req.user.store;
@@ -841,4 +842,12 @@ export const getCancelledSalesReport = expressAsyncHandler(async (req, res) => {
   });
 
   return new ApiResponse(200, report, 'Cancelled sales report fetched successfully').send(res);
+});
+
+export const parseVoiceInvoice = expressAsyncHandler(async (req, res) => {
+  const text = String(req.body?.text || '').trim();
+  if (!text || text.length > 500) throw new ApiError(400, 'Text is required (max 500 characters)');
+
+  const draft = await buildVoiceDraft(req.user.store, text);
+  return new ApiResponse(200, draft, 'Draft ready').send(res);
 });

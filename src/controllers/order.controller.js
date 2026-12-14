@@ -141,7 +141,7 @@ export const getLoadingSheets = expressAsyncHandler(async (req, res) => {
     page: req.query.page,
     limit: req.query.limit,
     search: req.query.search,
-    userId: isStaff ? req.user._id : null, 
+    userId: isStaff ? req.user._id : null,
   });
 
   return new ApiResponse(200, data, 'Loading sheets fetched successfully').send(res);
@@ -155,4 +155,10 @@ export const getLoadingSheetById = expressAsyncHandler(async (req, res) => {
 export const getDeliveryChallan = expressAsyncHandler(async (req, res) => {
   const challan = await orderService.getOrCreateDeliveryChallan(req.params.orderId, req.params.deliveryId, req.user);
   return new ApiResponse(200, challan, 'Challan fetched successfully').send(res);
+});
+
+export const getReservedStock = expressAsyncHandler(async (req, res) => {
+  const data = await orderService.getReservedStock(req.user.store);
+
+  return new ApiResponse(200, data, 'Reserved stock fetched successfully').send(res);
 });

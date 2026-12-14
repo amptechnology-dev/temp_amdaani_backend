@@ -13,6 +13,8 @@ import invoiceRoutes from './invoice.routes.js';
 router.use('/invoice', invoiceRoutes);
 import orderRoutes from './order.routes.js';
 router.use('/order', orderRoutes);
+import quotationRoutes from './quotation.routes.js';
+router.use('/quotation', quotationRoutes);
 import adsRoutes from './ads.routes.js';
 router.use('/ads', adsRoutes);
 import planRoutes from './plan.routes.js';

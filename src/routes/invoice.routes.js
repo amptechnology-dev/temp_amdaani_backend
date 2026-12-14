@@ -15,6 +15,7 @@ router
   .get(invoiceController.getInvoices);
 router.route('/id/:id').get(invoiceController.getInvoiceById).put(invoiceController.updateInvoice);
 router.route('/last').get(invoiceController.getLastInvoice);
+router.post('/voice-parse', checkActiveSubscription, invoiceController.parseVoiceInvoice);
 router.get('/product-wise',requireFeature('reports'), invoiceController.getProductWiseInvoices);
 router.get('/gst-sales-report',requireFeature('reports'), invoiceController.getGstSalesReport);
 router.get('/gst-sales-report/excel',requireFeature('reports'), invoiceController.exportGstSalesReportExcel);

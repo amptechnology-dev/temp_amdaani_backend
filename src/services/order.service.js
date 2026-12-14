@@ -1090,3 +1090,49 @@ export const getOrCreateDeliveryChallan = async (orderId, deliveryId, user) => {
     await session.endSession();
   }
 };
+
+/**
+ * Approved (ekhono invoice hoyni) order e kon product koto qty dhora ache
+ */
+export const getReservedStock = async (storeId) => {
+  const store = new mongoose.Types.ObjectId(String(storeId));
+
+  return Order.aggregate([
+    { $match: { store, status: 'approved', isInvoiceCreated: { $ne: true } } },
+    { $unwind: '$items' },
+
+    // ek order e same product duibar thakle jog hobe
+    {
+      $group: {
+        _id: { product: '$items.product', order: '$_id' },
+        orderNumber: { $first: '$orderNumber' },
+        quantity: { $sum: '$items.quantity' },
+      },
+    },
+    { $sort: { orderNumber: 1 } },
+
+    // product wise total + order list
+    {
+      $group: {
+        _id: '$_id.product',
+        totalReserved: { $sum: '$quantity' },
+        orders: {
+          $push: { orderId: '$_id.order', orderNumber: '$orderNumber', quantity: '$quantity' },
+        },
+      },
+    },
+
+    // latest current stock
+    { $lookup: { from: 'products', localField: '_id', foreignField: '_id', as: 'product' } },
+    { $unwind: '$product' },
+    {
+      $project: {
+        _id: 0,
+        productId: '$_id',
+        currentStock: '$product.currentStock',
+        totalReserved: 1,
+        orders: 1,
+      },
+    },
+  ]);
+};

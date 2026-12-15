@@ -1,3 +1,4 @@
+#!/bin/bash
 set -e
 
 DOMAIN="amdaani.v1.amptechnology.in"
@@ -24,7 +25,7 @@ if sudo test -f "$CERT_PATH"; then
 
   # Give app a moment to start, then reload nginx
   sleep 5
-  docker compose exec nginx nginx -s reload || true
+  docker compose exec -T nginx nginx -s reload
 
   echo ""
   echo "=== Redeploy complete! ==="
@@ -38,7 +39,6 @@ fi
 echo "No certificate found — starting first-time SSL setup..."
 
 # Write a temporary HTTP-only nginx config for ACME challenge
-# (keeps the HTTPS block out so nginx doesn't fail on missing cert files)
 cat > ./nginx/conf.d/app.conf << 'NGINXEOF'
 server {
     listen 80;
@@ -104,7 +104,6 @@ fi
 echo "Certificate obtained successfully!"
 
 # Restore the real HTTPS nginx config from the repo
-# (app.conf is committed to git — no generation needed here)
 git checkout -- ./nginx/conf.d/app.conf
 echo "HTTPS nginx config restored from repo."
 
@@ -119,7 +118,7 @@ echo "Waiting for services to be ready..."
 sleep 8
 
 # Reload nginx with the HTTPS config now that certs exist
-docker compose exec nginx nginx -s reload || true
+docker compose exec -T nginx nginx -s reload
 
 echo ""
 echo "=== SSL setup complete! ==="

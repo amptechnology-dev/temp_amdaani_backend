@@ -58,13 +58,14 @@ jobs:
         env:
           GHCR_USER: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ENV_FILE: ${{ secrets.ENV_FILE }}
         with:
           host: ${{ secrets.SSH_HOST }}
           username: ${{ secrets.SSH_USERNAME }}
           key: ${{ secrets.SSH_KEY }}
           port: 22
           command_timeout: 20m
-          envs: GHCR_USER,GHCR_TOKEN
+          envs: GHCR_USER,GHCR_TOKEN,ENV_FILE
           script: |
             set -e
 
@@ -79,8 +80,9 @@ jobs:
             git fetch origin main
             git reset --hard origin/main
 
-            # Write env file from GitHub secret
-            echo "${{ secrets.ENV_FILE }}" > .env
+            # Write env file from GitHub secret (safe for quotes/$/backticks)
+            printf '%s\n' "$ENV_FILE" > .env
+            chmod 600 .env
 
             # Ensure certbot directories exist with correct permissions
             mkdir -p ./certbot/www/.well-known/acme-challenge ./certbot/conf

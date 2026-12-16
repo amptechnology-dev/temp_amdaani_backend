@@ -14,6 +14,66 @@ const AUDIO_MODEL = process.env.GEMINI_AUDIO_MODEL || 'gemini-3.5-flash-lite';
 const IMAGE_MODEL = process.env.GEMINI_IMAGE_MODEL || 'gemini-3.5-flash-lite';
 const PAYMENT_METHODS = ['cash', 'upi', 'card', 'bank_transfer', 'cheque'];
 const PAYMENT_TYPES = ['full', 'partial', 'unpaid'];
+const DEFAULT_UNIT = 'PCS';
+
+// ======================================================================
+// Units
+// label -> all the ways a unit can be said or written
+// ======================================================================
+const UNIT_TABLE = {
+  PCS: ['pcs', 'pc', 'piece', 'pieces', 'nos', 'unit', 'units', 'পিস', 'পিছ', 'पीस', 'नग'],
+  KG: ['kg', 'kgs', 'kilo', 'kilos', 'kilogram', 'kilograms', 'কেজি', 'কিলো', 'किलो', 'केजी', 'किग्रा'],
+  GM: ['g', 'gm', 'gms', 'gram', 'grams', 'gramme', 'গ্রাম', 'ग्राम'],
+  LTR: ['l', 'lt', 'ltr', 'ltrs', 'liter', 'litre', 'liters', 'litres', 'লিটার', 'लीटर'],
+  ML: ['ml', 'mls', 'millilitre', 'milliliter', 'মিলি', 'मिली'],
+  BOX: ['box', 'boxes', 'বক্স', 'बॉक्स', 'डिब्बा'],
+  CARTON: ['carton', 'cartons', 'ctn', 'কার্টন', 'कार्टन'],
+  PACKET: ['packet', 'packets', 'pkt', 'pack', 'packs', 'প্যাকেট', 'पैकेट'],
+  DOZEN: ['dozen', 'doz', 'dzn', 'ডজন', 'दर्जन'],
+  BAG: ['bag', 'bags', 'sack', 'sacks', 'bosta', 'bori', 'বস্তা', 'বোরা', 'बोरी', 'बोरा'],
+  BOTTLE: ['bottle', 'bottles', 'btl', 'বোতল', 'बोतल'],
+  METER: ['meter', 'meters', 'metre', 'metres', 'mtr', 'মিটার', 'मीटर'],
+  PAIR: ['pair', 'pairs', 'joda', 'জোড়া', 'जोड़ी'],
+};
+
+// ======================================================================
+// Text helpers
+// ======================================================================
+const STOP = new Set(['quantity', 'qty', 'piece', 'pieces', 'pcs', 'pc', 'nos', 'please', 'and', 'the', 'of', 'x']);
+
+const clean = (s) => String(s || '').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim();
+const tokens = (s) => [...new Set(clean(s).split(' ').filter((w) => w && !STOP.has(w)))];
+
+// capitalize only fully lowercase words, so "iPhone" stays "iPhone"
+const toTitle = (s) =>
+  String(s || '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .replace(/\p{L}+/gu, (w) => (w === w.toLowerCase() ? w[0].toUpperCase() + w.slice(1) : w))
+    .slice(0, 100);
+
+const UNIT_ALIAS = new Map();
+for (const [label, list] of Object.entries(UNIT_TABLE)) {
+  UNIT_ALIAS.set(clean(label), label);
+  list.forEach((w) => UNIT_ALIAS.set(clean(w), label));
+}
+
+// "Piece" / "pcs" / "পিস" -> "PCS", "Kg" / "kilo" / "কেজি" -> "KG"; unknown words stay as they are
+const unitKey = (u) => {
+  const c = clean(u);
+  return c ? UNIT_ALIAS.get(c) || c : '';
+};
+
+// unit said by the user -> the exact spelling the shop already uses (e.g. "Piece"), else a clean label
+const resolveUnit = (raw, storeUnits) => {
+  const key = unitKey(raw);
+  if (!key) return null;
+
+  const same = storeUnits.find((u) => unitKey(u) === key);
+  if (same) return same;
+
+  return UNIT_TABLE[key] ? key : String(raw).trim().slice(0, 20);
+};
 
 // ======================================================================
 // Prompts
@@ -27,15 +87,19 @@ const catalogText = (products) =>
 const NAME_RULES = `- "name": if the item is clearly one of the known products above (even if spelled or pronounced differently), return that known product's name EXACTLY as written in the list. Otherwise return the item words written in English letters (transliteration).
 - NEVER translate a product name into another word and NEVER guess a different product. Keep the original words. A Bengali/Hindi product name must not become its English meaning. If unsure, keep the words as they are.
 - "name" must be singular, without quantity, unit or filler words.
-- Each product appears ONCE in items unless clearly named twice with different quantities.`;
+- Each product appears ONCE in items unless clearly named twice with different quantities or units.`;
+
+const unitRules = (units) => `- "unit": the unit of measure said or written for that item, in English letters (kg, gm, ltr, ml, pcs, box, packet, dozen, bag, bottle, meter, pair, ...). Units already used in this shop: ${units.join(', ') || '(none)'}. If the unit means the same as one of them, return that exact word.
+- If NO unit is said or written for an item, "unit" MUST be null. NEVER assume piece or any other unit. Counting words like ta, ti, টা, টি are not units.
+- Quantity and unit go together: "5 kilo atta", "atta 5 kg", "2.5 ltr oil", "dhai kilo" = 2.5 kg, "aadha kilo" = 0.5 kg, "pao kilo" = 0.25 kg, "ek dozen", "do box". If a price is said "per kg", "kilo", "per ltr" etc., it is the price for ONE of that unit.`;
 
 const PAYMENT_RULES = `- "customerMobile": digits only, or empty.
 - paymentMethod: cash, upi, card, bank_transfer or cheque.
 - paymentType: full, partial or unpaid. "paidAmount": number only for partial payment, else null.`;
 
-const buildAudioPrompt = (products) => `You will hear a shopkeeper's order. The speech can be Bengali, Hindi, English or a mix of them (often a rural dialect, spoken fast).
+const buildAudioPrompt = (products, units) => `You will hear a shopkeeper's order. The speech can be Bengali, Hindi, English or a mix of them (often a rural dialect, spoken fast).
 Understand it and return ONLY JSON. All text values must be in English letters.
-{"transcript":"","customerName":"","customerMobile":"","items":[{"name":"","quantity":null,"price":null}],"cancelledItems":[],"paymentMethod":"cash","paymentType":"full","paidAmount":null}
+{"transcript":"","customerName":"","customerMobile":"","items":[{"name":"","quantity":null,"unit":null,"price":null}],"cancelledItems":[],"paymentMethod":"cash","paymentType":"full","paidAmount":null}
 
 Known products of this shop:
 ${catalogText(products)}
@@ -47,13 +111,14 @@ ${NAME_RULES}
 - Corrections: the speaker may take back an item with words like na, na na, korba na, nibo na, thak, bad dao, cancel, nahi, mat karo, hata do. A cancelled item must NOT be in "items"; put its name in "cancelledItems". A later statement about the same product overrides an earlier one.
 - Typical pattern: "<product> <N> ta <P> taka kore" means quantity N and price P for ONE unit ("kore"/"each" = per unit). If a product is followed by two numbers and only the second has taka/rate/kore, the first is the quantity and the second is the price. Example: "fevistick 30 50 taka kore" -> quantity 30, price 50.
 - "quantity": a number. If no quantity is said, use null.
+${unitRules(units)}
 - Number words (Bengali/Hindi): ek/ekta/एक=1, dui/duto/do/दो=2, tin/teen=3, char/chaar=4, panch/paanch=5, choy/chhe=6, saat=7, aath=8, noy/nau=9, dosh/das=10, egaro=11, baro=12, tero=13, chouddo=14, ponero/pondro=15, sholo=16, bish/bis=20, tirish/trish/tish=30, challish=40, ponchash/pochash=50, shottor=70, ashi=80, nobboi=90, sho/so=100 (dui sho=200, panch sho=500), hajar=1000, der/dedh=1.5, arai/dhai=2.5.
 - "price": the amount in taka/rupees for ONE unit, when a price word (price, rate, dam, daam, taka, rupee, kore, कीमत, भाव) is said. Otherwise null. A number next to a quantity word with no money word is a quantity, NEVER a price.
 ${PAYMENT_RULES}`;
 
-const buildImagePrompt = (products) => `You will see an image of a shop order or item list. It can be a handwritten note, a printed bill, a table, or a chat screenshot. The text can be Bengali, Hindi, English or a mix of them.
+const buildImagePrompt = (products, units) => `You will see an image of a shop order or item list. It can be a handwritten note, a printed bill, a table, or a chat screenshot. The text can be Bengali, Hindi, English or a mix of them.
 Read it and return ONLY JSON. All text values must be in English letters.
-{"extractedText":"","customerName":"","customerMobile":"","items":[{"name":"","quantity":null,"price":null}],"cancelledItems":[],"paymentMethod":"cash","paymentType":"full","paidAmount":null}
+{"extractedText":"","customerName":"","customerMobile":"","items":[{"name":"","quantity":null,"unit":null,"price":null}],"cancelledItems":[],"paymentMethod":"cash","paymentType":"full","paidAmount":null}
 
 Known products of this shop:
 ${catalogText(products)}
@@ -65,7 +130,9 @@ Rules:
 - If the image is not an order or item list, or the text cannot be read, return an empty "items" array. Never invent items.
 ${NAME_RULES}
 - Lines that are struck through or clearly crossed out must NOT be in "items"; put their names in "cancelledItems".
-- "quantity": the number of units (columns like qty, quantity, pcs, nos, or forms like "5 pcs", "x5", "5 ta"). If no quantity is written, use null.
+- "quantity": the number of units (columns like qty, quantity, nos, or forms like "5 pcs", "x5", "5 ta", "2.5kg"). If no quantity is written, use null.
+${unitRules(units)}
+- A unit can come from a column (unit, uom) or be attached to the quantity ("5kg", "2 ltr", "1 dz").
 - "price": the rate for ONE unit (columns like rate, price, mrp, dam). If only a line total is written together with a quantity, price = line total divided by quantity. A single unlabeled number next to a product is a quantity, NEVER a price.
 - Bengali/Hindi digits must be converted to normal digits.
 ${PAYMENT_RULES}`;
@@ -157,22 +224,6 @@ const imageMime = (file) => {
 };
 
 // ======================================================================
-// Text helpers
-// ======================================================================
-const STOP = new Set(['quantity', 'qty', 'piece', 'pieces', 'pcs', 'pc', 'nos', 'please', 'and', 'the', 'of', 'x']);
-
-const clean = (s) => String(s || '').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim();
-const tokens = (s) => [...new Set(clean(s).split(' ').filter((w) => w && !STOP.has(w)))];
-
-// capitalize only fully lowercase words, so "iPhone" stays "iPhone"
-const toTitle = (s) =>
-  String(s || '')
-    .trim()
-    .replace(/\s+/g, ' ')
-    .replace(/\p{L}+/gu, (w) => (w === w.toLowerCase() ? w[0].toUpperCase() + w.slice(1) : w))
-    .slice(0, 100);
-
-// ======================================================================
 // Product matching
 // ======================================================================
 const distance = (a, b) => {
@@ -237,7 +288,7 @@ const nextInvoiceNumber = async (store) => {
   return `${store.settings?.invoicePrefix || 'INV'}-${fy}-${next}`;
 };
 
-// entry = { p, name, qty, price }   (p = null for a product that does not exist yet)
+// entry = { p, name, qty, price, unit }   (p = null for a product that does not exist yet)
 const addLine = (resolved, key, entry) => {
   const r = resolved.get(key);
   if (r) {
@@ -254,7 +305,7 @@ const assembleInvoice = async (store, resolved, meta) => {
   let subTotal = 0;
   let gstTotal = 0;
 
-  for (const { p, name, qty, price: spokenPrice } of resolved.values()) {
+  for (const { p, name, qty, price: spokenPrice, unit: spokenUnit } of resolved.values()) {
     // ---- product not in DB: keep it as a plain item, nothing is created ----
     if (!p) {
       const price = spokenPrice ?? 0;
@@ -267,7 +318,7 @@ const assembleInvoice = async (store, resolved, meta) => {
         isNewProduct: true,
         name,
         hsn: '',
-        unit: 'PCS',
+        unit: spokenUnit || DEFAULT_UNIT,
         mrp: null,
         sellingPrice: price,
         gstRate: 0,
@@ -299,7 +350,7 @@ const assembleInvoice = async (store, resolved, meta) => {
       isNewProduct: false,
       name: p.name,
       hsn: p.hsn || '',
-      unit: p.unit || 'PCS',
+      unit: spokenUnit || p.unit || DEFAULT_UNIT,
       mrp: p.mrp || null,
       sellingPrice: price,
       gstRate: gst,
@@ -349,17 +400,19 @@ const loadProducts = (storeId) =>
     .select('name hsn unit mrp sellingPrice gstRate isTaxInclusive discountType discountPercentage discountPrice')
     .lean();
 
-// store + products first: the product list is sent to the AI as a hint
+// store + products first: the product list and units are sent to the AI as a hint
 const loadContext = async (storeId) => {
   const [store, products] = await Promise.all([Store.findById(storeId).lean(), loadProducts(storeId)]);
   if (!store) throw new ApiError(404, 'Store not found');
-  return { store, products };
+
+  const units = [...new Set(products.map((p) => String(p.unit || '').trim()).filter(Boolean))].slice(0, 30);
+  return { store, products, units };
 };
 
 // ======================================================================
 // Shared: AI JSON -> invoice draft (used by both audio and image)
 // ======================================================================
-const draftFromAI = async (store, products, ai) => {
+const draftFromAI = async (store, products, units, ai) => {
   const resolved = new Map();
   const warnings = [];
 
@@ -374,6 +427,7 @@ const draftFromAI = async (store, products, ai) => {
 
     const qty = readQty(row.quantity);
     const price = Number(row.price) > 0 ? Number(row.price) : null;
+    const unit = resolveUnit(row.unit, units); // null when no unit was said or written
 
     if (!(qty > 0) || qty > MAX_QTY) {
       warnings.push(`${name}: invalid quantity`);
@@ -385,14 +439,19 @@ const draftFromAI = async (store, products, ai) => {
     if (match) {
       const p = match.product;
       if (!match.exact) warnings.push(`"${name}" matched to "${p.name}"`);
-      addLine(resolved, String(p._id), { p, name: p.name, qty, price });
+
+      // said unit differs from the product's own unit and no price was said:
+      // the price on the line is still the product's price (per its own unit)
+      if (unit && p.unit && unitKey(unit) !== unitKey(p.unit) && !price) {
+        warnings.push(`"${p.name}": unit ${unit} differs from product unit ${p.unit}, price is per ${p.unit}`);
+      }
+
+      addLine(resolved, `${p._id}|${unitKey(unit)}`, { p, name: p.name, qty, price, unit });
     } else {
-      warnings.push(
-        price
-          ? `"${name}" not found in products, shown as a new item`
-          : `"${name}" not found in products, shown as a new item (price not said)`
-      );
-      addLine(resolved, `new:${clean(name)}`, { p: null, name, qty, price });
+      const notes = [price ? '' : 'price not said', unit ? '' : `unit not said, ${DEFAULT_UNIT} used`].filter(Boolean);
+      warnings.push(`"${name}" not found in products, shown as a new item${notes.length ? ` (${notes.join(', ')})` : ''}`);
+
+      addLine(resolved, `new:${clean(name)}|${unitKey(unit)}`, { p: null, name, qty, price, unit });
     }
   }
 
@@ -409,7 +468,7 @@ const draftFromAI = async (store, products, ai) => {
 
   const newProducts = invoice.items
     .filter((i) => i.isNewProduct)
-    .map((i) => ({ name: i.name, quantity: i.quantity, price: i.sellingPrice || null }));
+    .map((i) => ({ name: i.name, quantity: i.quantity, unit: i.unit, price: i.sellingPrice || null }));
 
   return { meta, newProducts, warnings: [...warnings, ...invoiceWarnings], invoice };
 };
@@ -421,17 +480,17 @@ const draftFromAI = async (store, products, ai) => {
 export const buildVoiceDraft = async (storeId, file) => {
   const t0 = Date.now();
   const mimeType = audioMime(file);
-  const { store, products } = await loadContext(storeId);
+  const { store, products, units } = await loadContext(storeId);
 
   const parts = [
     { text: 'Convert this order audio to JSON.' },
     { inlineData: { mimeType, data: file.buffer.toString('base64') } },
   ];
 
-  const ai = await callAI(buildAudioPrompt(products), parts, 30000, AUDIO_MODEL);
+  const ai = await callAI(buildAudioPrompt(products, units), parts, 30000, AUDIO_MODEL);
   console.log(`[voice] AI: ${Date.now() - t0}ms | ${mimeType} ${file.size} bytes =>`, JSON.stringify(ai));
 
-  const draft = await draftFromAI(store, products, ai);
+  const draft = await draftFromAI(store, products, units, ai);
   console.log(`[voice] total: ${Date.now() - t0}ms`);
 
   return { transcript: String(ai.transcript || ''), ...draft };
@@ -444,17 +503,17 @@ export const buildVoiceDraft = async (storeId, file) => {
 export const buildImageDraft = async (storeId, file) => {
   const t0 = Date.now();
   const mimeType = imageMime(file);
-  const { store, products } = await loadContext(storeId);
+  const { store, products, units } = await loadContext(storeId);
 
   const parts = [
     { inlineData: { mimeType, data: file.buffer.toString('base64') } },
     { text: 'Read this order image and convert it to JSON.' },
   ];
 
-  const ai = await callAI(buildImagePrompt(products), parts, 40000, IMAGE_MODEL);
+  const ai = await callAI(buildImagePrompt(products, units), parts, 40000, IMAGE_MODEL);
   console.log(`[image] AI: ${Date.now() - t0}ms | ${mimeType} ${file.size} bytes =>`, JSON.stringify(ai));
 
-  const draft = await draftFromAI(store, products, ai);
+  const draft = await draftFromAI(store, products, units, ai);
   console.log(`[image] total: ${Date.now() - t0}ms`);
 
   return { extractedText: String(ai.extractedText || ''), ...draft };

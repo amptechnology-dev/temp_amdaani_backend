@@ -13,8 +13,7 @@ import { roles } from '../config/roles.js';
 import { Invoice } from '../models/invoice.model.js';
 import { Purchase } from '../models/purchase.model.js';
 import { parseTimestampRange } from '../utils/dateRange.js';
-import { buildVoiceDraft } from '../services/voiceInvoice.service.js';
-import { resolveVoiceNavigation } from '../services/voiceNavigation.service.js';
+import { buildVoiceDraft, buildImageDraft } from '../services/voiceInvoice.service.js';
 
 export const createInvoice = expressAsyncHandler(async (req, res) => {
   req.body.store = req.user.store;
@@ -847,6 +846,13 @@ export const parseVoiceInvoice = expressAsyncHandler(async (req, res) => {
   if (!req.file?.buffer?.length) throw new ApiError(400, 'Audio file is required (field name: audio)');
 
   const draft = await buildVoiceDraft(req.user.store, req.file);
+  return new ApiResponse(200, draft, 'Draft ready').send(res);
+});
+
+export const parseImageInvoice = expressAsyncHandler(async (req, res) => {
+  if (!req.file?.buffer?.length) throw new ApiError(400, 'Image file is required (field name: image)');
+
+  const draft = await buildImageDraft(req.user.store, req.file);
   return new ApiResponse(200, draft, 'Draft ready').send(res);
 });
 

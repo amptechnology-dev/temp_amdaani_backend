@@ -12,6 +12,11 @@ const upload = multer({
   limits: { fileSize: 5 * 1024 * 1024 }, // 5 MB, enough for a short voice order
 });
 
+const imageUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 8 * 1024 * 1024 }, 
+});
+
 const router = Router();
 
 router.use(authenticate);
@@ -22,6 +27,7 @@ router
 router.route('/id/:id').get(invoiceController.getInvoiceById).put(invoiceController.updateInvoice);
 router.route('/last').get(invoiceController.getLastInvoice);
 router.post('/voice-parse', checkActiveSubscription, upload.single('audio'), invoiceController.parseVoiceInvoice);
+router.post('/image-parse', checkActiveSubscription, imageUpload.single('image'), invoiceController.parseImageInvoice);
 router.get('/product-wise', requireFeature('reports'), invoiceController.getProductWiseInvoices);
 router.get('/gst-sales-report', requireFeature('reports'), invoiceController.getGstSalesReport);
 router.get('/gst-sales-report/excel', requireFeature('reports'), invoiceController.exportGstSalesReportExcel);

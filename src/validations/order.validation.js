@@ -25,6 +25,7 @@ export const createOrder = {
       .test('is-valid-customer-id', 'Invalid Customer ID', (v) => isValidObjectId(v)),
 
     orderNumber: yup.string().trim().required('Order number is required'),
+    deliveryAddress: yup.string().trim().max(150),
 
     orderDate: yup
       .date()
@@ -36,19 +37,13 @@ export const createOrder = {
       .date()
       .nullable()
       .transform((value, originalValue) =>
-        originalValue === '' || originalValue === null || originalValue === undefined
-          ? null
-          : value
+        originalValue === '' || originalValue === null || originalValue === undefined ? null : value
       )
       .typeError('Delivery date must be a valid date')
       .min(yup.ref('orderDate'), 'Delivery date cannot be before order date')
       .default(null),
 
-    items: yup
-      .array()
-      .of(orderItemSchema)
-      .required('Items are required')
-      .min(1, 'At least one item is required'),
+    items: yup.array().of(orderItemSchema).required('Items are required').min(1, 'At least one item is required'),
   }),
 };
 

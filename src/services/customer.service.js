@@ -83,13 +83,23 @@ export const deleteCustomerById = async (id) => {
 };
 
 export const findOrCreateCustomer = async (store, data, session = null) => {
-  if (data._id) return data._id;
+  const deliveryAddress = String(data.deliveryAddress || '').trim();
+
+  // address dile tobei update hobe, faka hole purono ta muchbe na
+  const saveDeliveryAddress = async (id) => {
+    if (deliveryAddress) {
+      await Customer.updateOne({ _id: id, store }, { $set: { deliveryAddress } }, { session });
+    }
+    return id;
+  };
+
+  if (data._id) return saveDeliveryAddress(data._id);
   if (data.mobile === '') return null;
 
   const existingCustomer = await Customer.exists({ store, mobile: data.mobile }).session(session);
-  if (existingCustomer) return existingCustomer._id;
+  if (existingCustomer) return saveDeliveryAddress(existingCustomer._id);
 
-  const newCustomer = await createCustomer({ ...data, store }, session);
+  const newCustomer = await createCustomer({ ...data, deliveryAddress, store }, session);
   return newCustomer._id;
 };
 

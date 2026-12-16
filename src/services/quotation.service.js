@@ -44,6 +44,7 @@ const prepare = async (data, store, excludeId = null) => {
     customerName: customer.name,
     customerMobile: customer.mobile,
     customerAddress: customer.address,
+    deliveryAddress: String(data.deliveryAddress || '').trim(),
     customerGstNumber: customer.gstNumber,
     quotationNumber: data.quotationNumber,
     quotationDate: data.quotationDate,
@@ -102,7 +103,12 @@ export const createInvoiceFromQuotation = async (id, body, store, userId) => {
 
   let invoice;
   try {
-    invoice = await createInvoice({ ...body, store, userId });
+    invoice = await createInvoice({
+      ...body,
+      deliveryAddress: body.deliveryAddress ?? q.deliveryAddress,
+      store,
+      userId,
+    });
   } catch (err) {
     await Quotation.updateOne({ _id: q._id }, { $set: { isInvoiceCreated: false } });
     throw err;

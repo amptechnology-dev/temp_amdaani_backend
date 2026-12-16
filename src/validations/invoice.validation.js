@@ -56,6 +56,7 @@ export const createInvoice = {
         return /^[0-9]{10}$/.test(value);
       }),
     customerAddress: yup.string().nullable().trim().max(255),
+    deliveryAddress: yup.string().trim().max(150),
     customerCity: yup.string().nullable().trim().max(50),
     customerState: yup.string().nullable().trim().max(100),
     customerCountry: yup.string().nullable().trim().max(100),

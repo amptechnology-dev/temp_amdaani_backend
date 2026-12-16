@@ -18,9 +18,6 @@ export const createOrder = async (body) => {
   try {
     session.startTransaction();
 
-    // ===========================
-    // Customer Validation
-    // ===========================
     const customer = await Customer.findOne({
       _id: body.customer,
       store: body.store,
@@ -31,9 +28,6 @@ export const createOrder = async (body) => {
       throw new ApiError(404, 'Customer not found');
     }
 
-    // ===========================
-    // Duplicate Order Number Check
-    // ===========================
     const existingOrder = await Order.findOne({
       store: body.store,
       orderNumber: body.orderNumber,
@@ -55,49 +49,44 @@ export const createOrder = async (body) => {
         throw new ApiError(404, 'Product not found');
       }
 
-      const total = item.quantity * item.sellingPrice;
-
       orderItems.push({
         product: product._id,
-
         name: product.name,
         hsn: product.hsn,
         unit: product.unit,
         gstRate: product.gstRate,
         isTaxInclusive: product.isTaxInclusive,
-
         productPrice: Number(product.sellingPrice || 0),
-
         quantity: item.quantity,
         sellingPrice: item.sellingPrice,
-
         discount: 0,
-
-        total,
+        total: item.quantity * item.sellingPrice,
       });
     }
 
-    // ✅ Stock check (stockManagement ON thakle)
     await assertSufficientStock({
       storeId: body.store,
       items: orderItems,
       session,
     });
 
+    const deliveryAddress = String(body.deliveryAddress || '').trim();
+
+    // customer er kacheo save thakbe, porer bar auto-fill er jonno
+    if (deliveryAddress) {
+      await Customer.updateOne({ _id: customer._id }, { $set: { deliveryAddress } }, { session });
+    }
+
     const order = await Order.create(
       [
         {
           ...body,
-
-          // Customer snapshot
           customerName: customer.name,
           customerMobile: customer.mobile,
           customerAddress: customer.address,
           customerGstNumber: customer.gstNumber,
-
-          // Expected delivery date (empty / missing -> null)
+          deliveryAddress,
           deliveryDate: body.deliveryDate ? new Date(body.deliveryDate) : null,
-
           items: orderItems,
         },
       ],
@@ -137,12 +126,10 @@ export const updateOrder = async (orderId, data) => {
       throw new ApiError(404, 'Order not found');
     }
 
-    // Invoice hoye gele / deliver hoye gele order edit kora jabe na
     if (['invoiced', 'partially_delivered', 'delivered'].includes(order.status)) {
       throw new ApiError(400, `Cannot edit an order that is already ${order.status}`);
     }
 
-    // Customer Validation
     const customer = await Customer.findOne({
       _id: data.customer,
       store: order.store,
@@ -153,7 +140,6 @@ export const updateOrder = async (orderId, data) => {
       throw new ApiError(404, 'Customer not found');
     }
 
-    // Duplicate Order Number Check
     const existingOrder = await Order.findOne({
       _id: { $ne: orderId },
       store: order.store,
@@ -164,7 +150,6 @@ export const updateOrder = async (orderId, data) => {
       throw new ApiError(400, 'Order number already exists');
     }
 
-    // Prepare Items
     const orderItems = [];
 
     for (const item of items) {
@@ -177,58 +162,51 @@ export const updateOrder = async (orderId, data) => {
         throw new ApiError(404, 'Product not found');
       }
 
-      const total = item.quantity * item.sellingPrice;
-
       orderItems.push({
         product: product._id,
-
-        // Product Snapshot
         name: product.name,
         hsn: product.hsn,
         unit: product.unit,
         gstRate: product.gstRate,
         isTaxInclusive: product.isTaxInclusive,
-
         productPrice: Number(product.sellingPrice || 0),
-
-        // User Input
         sellingPrice: item.sellingPrice,
         quantity: item.quantity,
-
         discount: 0,
-
-        total,
+        total: item.quantity * item.sellingPrice,
       });
     }
 
-    // ✅ Stock check (stockManagement ON thakle)
     await assertSufficientStock({
       storeId: order.store,
       items: orderItems,
       session,
     });
 
+    const hasDeliveryAddress = data.deliveryAddress !== undefined;
+    const deliveryAddress = String(data.deliveryAddress || '').trim();
+
+    if (deliveryAddress) {
+      await Customer.updateOne({ _id: customer._id }, { $set: { deliveryAddress } }, { session });
+    }
+
     order.set({
       orderNumber: data.orderNumber,
       orderDate: data.orderDate,
-
       ...(Object.prototype.hasOwnProperty.call(data, 'deliveryDate') && {
         deliveryDate: data.deliveryDate ? new Date(data.deliveryDate) : null,
       }),
-
+      ...(hasDeliveryAddress && { deliveryAddress }),
       customer: customer._id,
       customerName: customer.name,
       customerMobile: customer.mobile,
       customerAddress: customer.address,
       customerGstNumber: customer.gstNumber,
-
       items: orderItems,
-
       edited: true,
     });
 
     await order.save({ session });
-
     await session.commitTransaction();
 
     return order;
@@ -426,6 +404,7 @@ export const getOrderById = async (id) => {
               state: 1,
               country: 1,
               postalCode: 1,
+              deliveryAddress: 1,
             },
           },
         ],
@@ -643,7 +622,6 @@ export const changeOrderStatus = async (orderId, data, user) => {
 };
 
 export const createInvoiceFromOrder = async (orderId, body, store, userId) => {
-  // Atomic lock: double click / ২টা request একসাথে এলে duplicate invoice হবে না
   const order = await Order.findOneAndUpdate(
     { _id: orderId, store, status: 'approved', isInvoiceCreated: { $ne: true } },
     { $set: { isInvoiceCreated: true } },
@@ -657,17 +635,18 @@ export const createInvoiceFromOrder = async (orderId, body, store, userId) => {
     throw new ApiError(400, 'Only approved orders can be converted into invoice');
   }
 
+  // form theke na ashle order er ta jabe
+  const deliveryAddress = String(body.deliveryAddress ?? order.deliveryAddress ?? '').trim();
+
   let invoice;
   try {
-    invoice = await createInvoice({ ...body, store, userId, order: order._id });
+    invoice = await createInvoice({ ...body, deliveryAddress, store, userId, order: order._id });
   } catch (err) {
-    // invoice fail হলে lock খুলে দাও
     await Order.updateOne({ _id: order._id }, { $set: { isInvoiceCreated: false } });
     throw err;
   }
 
-  // invoice.items-এ product id resolve হয়ে আছে (findOrCreateProduct)
-  const invoicedMap = new Map(); // pid -> { qty, line }
+  const invoicedMap = new Map();
   for (const it of invoice.items || []) {
     if (!it.product) continue;
     const pid = String(it.product);
@@ -684,7 +663,6 @@ export const createInvoiceFromOrder = async (orderId, body, store, userId) => {
     it.deliveredQty = 0;
   });
 
-  // Order-এ ছিল না, invoice-এর সময় add করা product (যেমন Mango)
   for (const [pid, { qty, line }] of invoicedMap) {
     if (orderPids.has(pid)) continue;
     order.items.push({
@@ -705,6 +683,7 @@ export const createInvoiceFromOrder = async (orderId, body, store, userId) => {
     });
   }
 
+  order.deliveryAddress = deliveryAddress;
   order.invoice = invoice._id;
   order.isInvoiceCreated = true;
   order.status = 'invoiced';
@@ -816,10 +795,10 @@ export const deliverOrders = async (data, user) => {
       order.deliveredBy = data.deliveredBy;
       order.deliveredByPhone = data.deliveredByPhone;
       if (data.lorryNumber) order.lorryNumber = data.lorryNumber;
-      if (data.deliveryAddress) order.deliveryAddress = data.deliveryAddress;
+      if (data.deliveryAddress != null) order.deliveryAddress = data.deliveryAddress;
 
       // ---- Challan (প্রতি order-এ একটা) ----
-      const deliveryAddress = data.deliveryAddress || order.deliveryAddress || order.customerAddress || '';
+      const deliveryAddress = data.deliveryAddress ?? order.deliveryAddress ?? '';
       const challanNumber = manualChallanNo || (await nextChallanNumber(order.store, session));
       const deliveryId = new mongoose.Types.ObjectId();
       const orderQty = round3(deliveredItems.reduce((s, i) => s + i.quantity, 0));
@@ -883,6 +862,7 @@ export const deliverOrders = async (data, user) => {
         orderNumber: order.orderNumber,
         customerName: order.customerName,
         customerMobile: order.customerMobile,
+        deliveryAddress, // 👈 notun line, customerMobile er tolay
         invoice: order.invoice || null,
         invoiceNumber: invoice?.invoiceNumber || '',
         challan: challan._id,
@@ -918,6 +898,7 @@ export const deliverOrders = async (data, user) => {
             orderNumber: o.orderNumber,
             customerName: o.customerName,
             customerMobile: o.customerMobile,
+            deliveryAddress: o.deliveryAddress || undefined, // 👈 notun line, customerMobile er tolay
             invoice: o.invoice || undefined,
             invoiceNumber: o.invoiceNumber,
             challan: o.challan,
@@ -1069,8 +1050,7 @@ export const getOrCreateDeliveryChallan = async (orderId, deliveryId, user) => {
           deliveredBy: d.deliveredBy,
           deliveredByPhone: d.deliveredByPhone,
           lorryNumber: d.lorryNumber || undefined,
-          deliveryAddress: d.deliveryAddress || order.deliveryAddress || order.customerAddress || undefined,
-          items,
+          deliveryAddress: d.deliveryAddress || order.deliveryAddress || undefined,
           totalQty: round3(items.reduce((s, i) => s + Number(i.quantity || 0), 0)),
         },
       ],

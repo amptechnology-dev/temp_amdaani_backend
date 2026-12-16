@@ -26,6 +26,7 @@ const quotationSchema = new mongoose.Schema(
     customerName: String,
     customerMobile: String,
     customerAddress: String,
+    deliveryAddress: { type: String, trim: true, default: '' },
     customerGstNumber: String,
     quotationNumber: { type: String, required: true },
     quotationDate: { type: Date, default: Date.now },

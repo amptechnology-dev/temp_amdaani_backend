@@ -12,6 +12,7 @@ const body = yup.object().shape({
   customer: id(),
   quotationNumber: yup.string().trim().required('Quotation number is required'),
   quotationDate: yup.date().required(),
+  deliveryAddress: yup.string().trim().max(150),
   validTill: yup
     .date()
     .nullable()

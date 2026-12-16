@@ -5,6 +5,12 @@ import * as invoiceSchema from '../validations/invoice.validation.js';
 import { authenticate } from '../middlewares/auth.middleware.js';
 import { requireFeature } from '../middlewares/feature.middleware.js';
 import { checkActiveSubscription } from '../middlewares/subscription.middleware.js';
+import multer from 'multer';
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 }, // 5 MB, enough for a short voice order
+});
 
 const router = Router();
 
@@ -15,24 +21,25 @@ router
   .get(invoiceController.getInvoices);
 router.route('/id/:id').get(invoiceController.getInvoiceById).put(invoiceController.updateInvoice);
 router.route('/last').get(invoiceController.getLastInvoice);
-router.post('/voice-parse', checkActiveSubscription, invoiceController.parseVoiceInvoice);
-router.get('/product-wise',requireFeature('reports'), invoiceController.getProductWiseInvoices);
-router.get('/gst-sales-report',requireFeature('reports'), invoiceController.getGstSalesReport);
-router.get('/gst-sales-report/excel',requireFeature('reports'), invoiceController.exportGstSalesReportExcel);
-router.get('/gst-purchase',requireFeature('reports'), invoiceController.getGstPurchaseReport);
-router.get('/gst-purchase/excel',requireFeature('reports'), invoiceController.exportGstPurchaseReportExcel);
-router.get('/profit-loss',requireFeature('reports'), invoiceController.getProfitLossReport);
-router.get('/stock-report',requireFeature('reports'), invoiceController.getItemStockReport);
+router.post('/voice-parse', checkActiveSubscription, upload.single('audio'), invoiceController.parseVoiceInvoice);
+router.get('/product-wise', requireFeature('reports'), invoiceController.getProductWiseInvoices);
+router.get('/gst-sales-report', requireFeature('reports'), invoiceController.getGstSalesReport);
+router.get('/gst-sales-report/excel', requireFeature('reports'), invoiceController.exportGstSalesReportExcel);
+router.get('/gst-purchase', requireFeature('reports'), invoiceController.getGstPurchaseReport);
+router.get('/gst-purchase/excel', requireFeature('reports'), invoiceController.exportGstPurchaseReportExcel);
+router.get('/profit-loss', requireFeature('reports'), invoiceController.getProfitLossReport);
+router.get('/stock-report', requireFeature('reports'), invoiceController.getItemStockReport);
 router.post('/add-payment/:invoiceId', validate(invoiceSchema.addPayment), invoiceController.addPayment);
 router.put('/status/:id', validate(invoiceSchema.changeInvoiceStatus), invoiceController.changeInvoiceStatus);
 router.get('/transactions', invoiceController.getTransactionsByStore);
 router.get('/transactions/:invoiceId', invoiceController.getTransactionsByInvoice);
 router.delete('/remove-payment/:paymentId', invoiceController.removePaymentFromInvoice);
 router.put('/payment/:paymentId/reverse', invoiceController.reversePayment);
-router.get('/customer-wise-report',requireFeature('reports'), invoiceController.getCustomerReport);
-router.get('/due-collection-report',requireFeature('reports'), invoiceController.getDueCollectionReport); 
+router.get('/customer-wise-report', requireFeature('reports'), invoiceController.getCustomerReport);
+router.get('/due-collection-report', requireFeature('reports'), invoiceController.getDueCollectionReport);
 router.get('/due-received/customers', invoiceController.getDueReceivedCustomers);
 router.get('/due-received/customers/:customerId', invoiceController.getDueReceivedCustomerDetails);
 router.get('/cancelled-report', requireFeature('reports'), invoiceController.getCancelledSalesReport);
+router.post('/voice-navigate', checkActiveSubscription, invoiceController.voiceNavigate);
 
 export default router;

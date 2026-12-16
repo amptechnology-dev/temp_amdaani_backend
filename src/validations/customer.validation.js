@@ -10,6 +10,7 @@ export const createCustomerSchema = {
       .required('Mobile number is required')
       .matches(/^[6-9]\d{9}$/, 'Invalid mobile number'),
     address: yup.string().trim().max(150),
+    deliveryAddress: yup.string().trim().max(150),
     city: yup.string().trim().max(50),
     state: yup.string().trim().max(100),
     country: yup.string().trim().max(100),
@@ -32,6 +33,7 @@ export const updateCustomerSchema = {
         .trim()
         .matches(/^[6-9]\d{9}$/, 'Invalid mobile number'),
       address: yup.string().trim().max(150),
+      deliveryAddress: yup.string().trim().max(150),
       city: yup.string().trim().max(50),
       state: yup.string().trim().max(100),
       country: yup.string().trim().max(100),

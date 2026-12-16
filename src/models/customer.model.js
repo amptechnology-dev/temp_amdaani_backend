@@ -27,6 +27,7 @@ const customerSchema = new mongoose.Schema(
       type: String,
       trim: true,
     },
+    deliveryAddress: { type: String, trim: true, default: '' },
     city: {
       type: String,
       trim: true,

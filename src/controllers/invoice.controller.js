@@ -10,10 +10,11 @@ import * as purchaseService from '../services/purchase.service.js';
 import mongoose from 'mongoose';
 import { Role } from '../models/role.model.js';
 import { roles } from '../config/roles.js';
-import {Invoice} from "../models/invoice.model.js";
-import {Purchase} from "../models/purchase.model.js"
+import { Invoice } from '../models/invoice.model.js';
+import { Purchase } from '../models/purchase.model.js';
 import { parseTimestampRange } from '../utils/dateRange.js';
 import { buildVoiceDraft } from '../services/voiceInvoice.service.js';
+import { resolveVoiceNavigation } from '../services/voiceNavigation.service.js';
 
 export const createInvoice = expressAsyncHandler(async (req, res) => {
   req.body.store = req.user.store;
@@ -768,7 +769,7 @@ export const getDueCollectionReport = expressAsyncHandler(async (req, res) => {
   // STAFF hole always nijer userId, OWNER hole query theke (optional)
   const userId = isStaff ? req.user._id : queryUserId;
 
-  const report = await invoiceService.getDueCollectionReport({  
+  const report = await invoiceService.getDueCollectionReport({
     store: req.user.store,
     startDate,
     endDate,
@@ -816,9 +817,7 @@ export const getTransactionsByInvoice = expressAsyncHandler(async (req, res) => 
     throw new ApiError(400, 'Invalid invoice id.');
   }
 
-  const invoice = await Invoice.findOne({ _id: invoiceId, store: req.user.store })
-    .select('_id transactions')
-    .lean();
+  const invoice = await Invoice.findOne({ _id: invoiceId, store: req.user.store }).select('_id transactions').lean();
 
   if (!invoice) {
     throw new ApiError(404, 'Invoice not found!', [
@@ -845,9 +844,16 @@ export const getCancelledSalesReport = expressAsyncHandler(async (req, res) => {
 });
 
 export const parseVoiceInvoice = expressAsyncHandler(async (req, res) => {
-  const text = String(req.body?.text || '').trim();
-  if (!text || text.length > 500) throw new ApiError(400, 'Text is required (max 500 characters)');
+  if (!req.file?.buffer?.length) throw new ApiError(400, 'Audio file is required (field name: audio)');
 
-  const draft = await buildVoiceDraft(req.user.store, text);
+  const draft = await buildVoiceDraft(req.user.store, req.file);
   return new ApiResponse(200, draft, 'Draft ready').send(res);
+});
+
+export const voiceNavigate = expressAsyncHandler(async (req, res) => {
+  const text = String(req.body?.text || '').trim();
+  if (!text || text.length > 300) throw new ApiError(400, 'Text is required (max 300 characters)');
+
+  const result = await resolveVoiceNavigation(text);
+  return new ApiResponse(200, result, result.found ? 'Navigation ready' : 'Please clarify').send(res);
 });

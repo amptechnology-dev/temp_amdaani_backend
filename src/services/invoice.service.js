@@ -59,16 +59,11 @@ export const createInvoice = async (data) => {
       }
       invoiceItems.push({
         ...item,
-
-        ...(productId
-          ? {
-              product: productId,
-            }
-          : {}),
+        ...(productId ? { product: productId } : {}),
       });
     }
 
-    // ✅ Stock check (stockManagement ON thakle, minus hote dibe na)
+    // ✅ Stock check
     await assertSufficientStock({
       storeId: data.store,
       items: invoiceItems,
@@ -82,6 +77,7 @@ export const createInvoice = async (data) => {
         name: data.customerName,
         mobile: data.customerMobile,
         address: data.customerAddress,
+        deliveryAddress: data.deliveryAddress,
         city: data.customerCity,
         state: data.customerState,
         country: data.customerCountry,
@@ -96,6 +92,7 @@ export const createInvoice = async (data) => {
       items: invoiceItems,
       customer: customerId,
       userId: data.userId,
+      deliveryAddress: data.deliveryAddress?.trim() || '',
 
       name: store.name,
       tagline: store.tagline,
@@ -125,31 +122,22 @@ export const createInvoice = async (data) => {
 
       settings: {
         invoicePrefix: data.settings?.invoicePrefix || store.settings?.invoicePrefix || 'INV',
-
         invoiceStartNumber: data.settings?.invoiceStartNumber || store.settings?.invoiceStartNumber || 1,
-
         taxRates: data.settings?.taxRates || store.settings?.taxRates || [],
-
         invoiceTerms: data.settings?.invoiceTerms || store.settings?.invoiceTerms,
-
         stockManagement: data.settings?.stockManagement ?? store.settings?.stockManagement ?? false,
-
         purchaseOrderManagement:
           data.settings?.purchaseOrderManagement ?? store.settings?.purchaseOrderManagement ?? false,
       },
 
       logoUrl: store.logoUrl,
-
       signatureUrl: store.signatureUrl,
-
       isActive: store.isActive,
     };
 
     const invoice = new Invoice(invoiceDoc);
 
-    await invoice.save({
-      session,
-    });
+    await invoice.save({ session });
 
     await createTransaction(
       {
@@ -165,7 +153,7 @@ export const createInvoice = async (data) => {
     );
 
     await createupdateStockAfterSale(invoice, session);
-        await allocateBatchesForSale(invoice, session);
+    await allocateBatchesForSale(invoice, session);
 
     await session.commitTransaction();
 
@@ -216,7 +204,7 @@ export const updateInvoice = async (invoiceId, data, user = null) => {
       ]);
     }
 
-    // --- Step 1: Build invoice items (with resolved productIds) ---
+    // --- Step 1: Build invoice items ---
     const invoiceItems = [];
 
     for (const item of items) {
@@ -232,7 +220,7 @@ export const updateInvoice = async (invoiceId, data, user = null) => {
       });
     }
 
-    // ✅ Stock check: purono invoice er quantity gulo ferot pawa jabe, tai oigulo add kore check
+    // Stock check
     const alreadyReserved = new Map();
     if (invoice.status !== 'cancelled') {
       for (const oldItem of invoice.items || []) {
@@ -257,6 +245,7 @@ export const updateInvoice = async (invoiceId, data, user = null) => {
         name: data.customerName,
         mobile: data.customerMobile,
         address: data.customerAddress,
+        deliveryAddress: data.deliveryAddress,
         city: data.customerCity,
         state: data.customerState,
         country: data.customerCountry,
@@ -270,7 +259,7 @@ export const updateInvoice = async (invoiceId, data, user = null) => {
     await reverseStockAfterSale(invoice, session);
     await restoreBatchesForSale(invoice, session);
 
-    // --- Step 4: Paid / due / status (server e abar hishab) ---
+    // --- Step 4: Paid / due / status ---
     const grandTotal = round2(data.grandTotal ?? invoice.grandTotal ?? 0);
     const requestedPaid =
       data.amountPaid !== undefined && data.amountPaid !== null
@@ -287,7 +276,7 @@ export const updateInvoice = async (invoiceId, data, user = null) => {
     const amountDue = round2(Math.max(grandTotal - requestedPaid, 0));
     const paymentStatus = requestedPaid <= 0 ? 'unpaid' : amountDue <= 0 ? 'paid' : 'partial';
 
-    // --- Step 5: Update invoice fields ---
+    // --- Step 5: Update invoice fields (deliveryAddress ...data theke save hobe) ---
     invoice.set({
       ...data,
       items: invoiceItems,
@@ -299,7 +288,7 @@ export const updateInvoice = async (invoiceId, data, user = null) => {
     });
     await invoice.save({ session });
 
-    // --- Step 6: Initial payment transaction IN-PLACE update (notun transaction na) ---
+    // --- Step 6: Initial payment transaction update ---
     if (activeInitial) {
       const $set = { amount: requestedPaid, isInitial: true };
       if (data.paymentMethod) $set.paymentMethod = data.paymentMethod;
@@ -307,7 +296,6 @@ export const updateInvoice = async (invoiceId, data, user = null) => {
 
       await Transaction.updateOne({ _id: activeInitial._id }, { $set }, { session });
     } else if (requestedPaid > 0 || initials.length === 0) {
-      // initial payment cancel/reverse hoye gechilo ba kono din chilo na
       await createTransaction(
         {
           store: invoice.store,
@@ -323,14 +311,7 @@ export const updateInvoice = async (invoiceId, data, user = null) => {
     }
 
     // --- Step 7: Apply new stock ---
-    await updateStockAfterSale(
-      {
-        ...data,
-        _id: invoice._id,
-        items: invoiceItems,
-      },
-      session
-    );
+    await updateStockAfterSale({ ...data, _id: invoice._id, items: invoiceItems }, session);
     await allocateBatchesForSale(invoice, session);
 
     await session.commitTransaction();
@@ -347,11 +328,7 @@ export const updateInvoice = async (invoiceId, data, user = null) => {
 
 export const getInvoiceById = async (id) => {
   const result = await Invoice.aggregate([
-    {
-      $match: {
-        _id: new mongoose.Types.ObjectId(id),
-      },
-    },
+    { $match: { _id: new mongoose.Types.ObjectId(id) } },
     {
       $lookup: {
         from: 'customers',
@@ -364,6 +341,7 @@ export const getInvoiceById = async (id) => {
               name: 1,
               mobile: 1,
               address: 1,
+              deliveryAddress: 1,
               gstNumber: 1,
               city: 1,
               state: 1,
@@ -374,29 +352,14 @@ export const getInvoiceById = async (id) => {
         ],
       },
     },
-    {
-      $unwind: {
-        path: '$customerDetails',
-        preserveNullAndEmptyArrays: true,
-      },
-    },
+    { $unwind: { path: '$customerDetails', preserveNullAndEmptyArrays: true } },
     {
       $lookup: {
         from: 'products',
         localField: 'items.product',
         foreignField: '_id',
         as: 'productDetails',
-        pipeline: [
-          {
-            $project: {
-              name: 1,
-              hsn: 1,
-              unit: 1,
-              sellingPrice: 1,
-              gstRate: 1,
-            },
-          },
-        ],
+        pipeline: [{ $project: { name: 1, hsn: 1, unit: 1, sellingPrice: 1, gstRate: 1 } }],
       },
     },
     {
@@ -406,9 +369,7 @@ export const getInvoiceById = async (id) => {
         foreignField: 'invoice',
         as: 'transactions',
         pipeline: [
-          {
-            $sort: { createdAt: -1 },
-          },
+          { $sort: { createdAt: -1 } },
           {
             $project: {
               amount: 1,
@@ -438,6 +399,7 @@ export const getInvoiceById = async (id) => {
         customerName: 1,
         customerMobile: 1,
         customerAddress: 1,
+        deliveryAddress: 1,
         customerGstNumber: 1,
         customerCity: 1,
         customerState: 1,
@@ -481,14 +443,9 @@ export const getInvoiceById = async (id) => {
   const invoice = result[0];
   if (!invoice) return null;
 
-  // Edit lock info (frontend eta dekhe edit form khulbe kina thik kore)
   const { activeDues, dueCollectedAmount } = await splitInvoicePayments(invoice._id);
 
-  return {
-    ...invoice,
-    isEditLocked: activeDues.length > 0,
-    dueCollectedAmount,
-  };
+  return { ...invoice, isEditLocked: activeDues.length > 0, dueCollectedAmount };
 };
 
 export const queryInvoices = async (filter = {}, options = {}) => {
@@ -2476,10 +2433,7 @@ export const reversePaymentOnInvoice = async (paymentId, { store, reason, user }
 const escapeRegex = (str = '') => String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 // Due received transaction gulor common pipeline (initial payment bad)
-const dueReceivedStages = (
-  storeId,
-  { customerId = null, userId = null, startDate = null, endDate = null } = {}
-) => [
+const dueReceivedStages = (storeId, { customerId = null, userId = null, startDate = null, endDate = null } = {}) => [
   {
     $match: {
       store: storeId,
@@ -2594,6 +2548,7 @@ export const getDueReceivedCustomers = async ({
         mobile: { $ifNull: ['$c.mobile', '$customerMobile'] },
         gstNumber: '$c.gstNumber',
         address: '$c.address',
+        deliveryAddress: '$c.deliveryAddress',
         state: '$c.state',
         country: '$c.country',
         totalAmount: { $round: ['$totalAmount', 2] },
@@ -2662,7 +2617,7 @@ export const getDueReceivedCustomerDetails = async ({ store, customerId, userId 
   const customerDoc = await mongoose
     .model('Customer')
     .findOne({ _id: cId })
-    .select('name mobile address city state gstNumber')
+    .select('name mobile address deliveryAddress city state gstNumber')
     .lean();
 
   const party = customerDoc || {

@@ -27,6 +27,7 @@ const invoiceSchema = new mongoose.Schema(
     customerName: { type: String },
     customerMobile: { type: String },
     customerAddress: { type: String },
+    deliveryAddress: { type: String, trim: true, default: '' },
     customerGstNumber: { type: String },
     // Invoice Details
     invoiceNumber: { type: String, required: true },

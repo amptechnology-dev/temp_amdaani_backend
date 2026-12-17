@@ -20,8 +20,9 @@ const customerSchema = new mongoose.Schema(
     },
     mobile: {
       type: String,
-      required: true,
       trim: true,
+      // empty value is never stored, so "no mobile" customers do not collide in the unique index
+      set: (v) => String(v ?? '').trim() || undefined,
     },
     address: {
       type: String,
@@ -58,7 +59,11 @@ const customerSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
-customerSchema.index({ store: 1, mobile: 1 }, { unique: true, sparse: true });
+// only customers WITH a mobile number take part in the unique rule
+customerSchema.index(
+  { store: 1, mobile: 1 },
+  { unique: true, partialFilterExpression: { mobile: { $type: 'string' } } }
+);
 customerSchema.index({ store: 1, name: 1 });
 customerSchema.plugin(aggregatePaginate);
 

@@ -845,14 +845,14 @@ export const getCancelledSalesReport = expressAsyncHandler(async (req, res) => {
 export const parseVoiceInvoice = expressAsyncHandler(async (req, res) => {
   if (!req.file?.buffer?.length) throw new ApiError(400, 'Audio file is required (field name: audio)');
 
-  const draft = await buildVoiceDraft(req.user.store, req.file);
+  const draft = await buildVoiceDraft(req.user.store, req.user.id, req.file);
   return new ApiResponse(200, draft, 'Draft ready').send(res);
 });
 
 export const parseImageInvoice = expressAsyncHandler(async (req, res) => {
   if (!req.file?.buffer?.length) throw new ApiError(400, 'Image file is required (field name: image)');
 
-  const draft = await buildImageDraft(req.user.store, req.file);
+  const draft = await buildImageDraft(req.user.store, req.user.id, req.file);
   return new ApiResponse(200, draft, 'Draft ready').send(res);
 });
 

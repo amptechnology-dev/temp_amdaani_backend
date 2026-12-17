@@ -1,14 +1,18 @@
 import yup from 'yup';
 import { isValidObjectId } from 'mongoose';
 
+// empty string -> undefined, so an empty mobile is treated as "not given"
+const optionalMobile = () =>
+  yup
+    .string()
+    .trim()
+    .transform((v) => (v === '' ? undefined : v))
+    .matches(/^[6-9]\d{9}$/, { message: 'Invalid mobile number', excludeEmptyString: true });
+
 export const createCustomerSchema = {
   body: yup.object().shape({
-    name: yup.string().trim().max(255, 'Category name must be at most 255 characters'),
-    mobile: yup
-      .string()
-      .trim()
-      .required('Mobile number is required')
-      .matches(/^[6-9]\d{9}$/, 'Invalid mobile number'),
+    name: yup.string().trim().max(255, 'Customer name must be at most 255 characters'),
+    mobile: optionalMobile(), // mobile is optional now (customers can be created from a voice order with only a name)
     address: yup.string().trim().max(150),
     deliveryAddress: yup.string().trim().max(150),
     city: yup.string().trim().max(50),
@@ -27,11 +31,8 @@ export const updateCustomerSchema = {
   body: yup
     .object()
     .shape({
-      name: yup.string().trim().max(255, 'Category name must be at most 255 characters'),
-      mobile: yup
-        .string()
-        .trim()
-        .matches(/^[6-9]\d{9}$/, 'Invalid mobile number'),
+      name: yup.string().trim().max(255, 'Customer name must be at most 255 characters'),
+      mobile: optionalMobile(),
       address: yup.string().trim().max(150),
       deliveryAddress: yup.string().trim().max(150),
       city: yup.string().trim().max(50),

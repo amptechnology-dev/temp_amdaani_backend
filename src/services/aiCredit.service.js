@@ -57,7 +57,7 @@ const reserve = async (store, subscription) => {
     if (used) return { source: 'free' };
   }
 
-  throw new ApiError(402, 'AI credit sesh. Voice/Image billing use korte recharge ba plan upgrade korun.');
+  throw new ApiError(402, 'Your credit wallet is 0 please take AI subscription plan');
 };
 
 // Gemini call er pore: actual token onujayi hisab

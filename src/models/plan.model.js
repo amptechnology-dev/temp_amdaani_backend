@@ -29,6 +29,11 @@ const PlanSchema = new mongoose.Schema({
     reports: { type: Boolean, default: false },
     purchaseManagement: { type: Boolean, default: false },
   },
+  ai: {
+    credit: { type: Number, default: 0, min: 0 }, // ₹, kinle wallet e jabe
+    freeRequestLimit: { type: Number, default: 0, min: 0 }, // sudhu free plan
+    freeDays: { type: Number, default: 0, min: 0 }, // sudhu free plan
+  },
   isActive: { type: Boolean, default: true },
 });
 

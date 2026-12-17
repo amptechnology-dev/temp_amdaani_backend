@@ -5,13 +5,13 @@ import { ApiError } from '../utils/responseHandler.js';
 import { buildPayuFormData } from '../utils/payu.js';
 import { getStoreById } from './store.services.js';
 import config from '../config/config.js';
-import { validatePayuResponse } from '../utils/payu.js';
 import { resetUsage } from '../services/usage.service.js';
 import { Referral } from '../models/referral.model.js';
 import { ReferralSettings } from '../models/referralSettings.model.js';
 import { WalletTransaction } from '../models/wallettransaction.js';
 import { UserTracking } from '../models/userTracking.model.js';
 import { User } from '../models/user.model.js';
+import { grantAiCredit } from './aiCredit.service.js';
 
 export const getActivePlans = async () => {
   return Plan.find({ isActive: true });
@@ -102,98 +102,63 @@ export const createOrRenewFreePlan = async (storeId) => {
  */
 export const initiatePayment = async (planId, storeId) => {
   const [plan, store] = await Promise.all([Plan.findById(planId), getStoreById(storeId)]);
+  if (!plan || !store) throw new ApiError(404, 'Plan or store not found');
 
-  if (!plan || !store) {
-    throw new Error('Plan or store not found');
+  const isTopup = plan.planType === 'topup';
+  if (isTopup) {
+    const active = await getCurrentSubscription(storeId);
+    if (!active || active.price === 0) {
+      throw new ApiError(400, 'Recharge korte active paid plan lagbe');
+    }
   }
 
   let discount = 0;
   let referral = null;
   let walletUsed = 0;
+  let currentWallet = 0;
 
-  // -----------------------------
-  // Referral Check
-  // -----------------------------
-  referral = await Referral.findOne({
-    referredStore: storeId,
-    rewardStatus: 'pending',
-  });
+  // referral discount ar wallet sudhu regular plan e
+  if (!isTopup) {
+    referral = await Referral.findOne({ referredStore: storeId, rewardStatus: 'pending' });
 
-  if (referral) {
-    const settings = await ReferralSettings.findOne({ isActive: true });
-
-    if (settings) {
-      const expiryDate = new Date(referral.createdAt.getTime() + settings.validityDays * 24 * 60 * 60 * 1000);
-
-      if (new Date() <= expiryDate) {
-        discount = settings.receiverAmount || 0;
-      } else {
-        referral = null;
+    if (referral) {
+      const settings = await ReferralSettings.findOne({ isActive: true });
+      if (settings) {
+        const expiryDate = new Date(referral.createdAt.getTime() + settings.validityDays * 24 * 60 * 60 * 1000);
+        if (new Date() <= expiryDate) discount = settings.receiverAmount || 0;
+        else referral = null;
       }
     }
-  }
 
-  // -----------------------------
-  // Wallet Balance (ONLY usable wallet)
-  // -----------------------------
-  const walletBalance = await WalletTransaction.aggregate([
-    {
-      $match: {
-        store: store._id,
-      },
-    },
-
-    {
-      $group: {
-        _id: '$store',
-        balance: {
-          $sum: {
-            $cond: [
-              { $eq: ['$type', 'credit'] },
-
-              {
-                $cond: [{ $eq: ['$isExpiry', false] }, '$amount', 0],
-              },
-
-              { $multiply: ['$amount', -1] },
-            ],
+    const walletBalance = await WalletTransaction.aggregate([
+      { $match: { store: store._id } },
+      {
+        $group: {
+          _id: '$store',
+          balance: {
+            $sum: {
+              $cond: [
+                { $eq: ['$type', 'credit'] },
+                { $cond: [{ $eq: ['$isExpiry', false] }, '$amount', 0] },
+                { $multiply: ['$amount', -1] },
+              ],
+            },
           },
         },
       },
-    },
-  ]);
+    ]);
+    currentWallet = walletBalance?.[0]?.balance || 0;
+  }
 
-  const currentWallet = walletBalance?.[0]?.balance || 0;
-
-  // -----------------------------
-  // Price Calculation
-  // -----------------------------
   const basePrice = Number(plan.price || 0);
-
-  let priceAfterDiscount = basePrice - discount;
-
-  if (priceAfterDiscount < 0) {
-    priceAfterDiscount = 0;
-  }
-
-  // wallet use (skip if referral first purchase)
-  if (currentWallet > 0) {
-    walletUsed = Math.min(currentWallet, priceAfterDiscount);
-  }
+  const priceAfterDiscount = Math.max(0, basePrice - discount);
+  if (currentWallet > 0) walletUsed = Math.min(currentWallet, priceAfterDiscount);
 
   const payableAmount = priceAfterDiscount - walletUsed;
-
-  const gstRate = 0.18;
-
-  const gstAmount = payableAmount * gstRate;
-
+  const gstAmount = payableAmount * 0.18;
   const amountWithGst = parseFloat((payableAmount + gstAmount).toFixed(2));
 
-  // -----------------------------
-  // Transaction Setup
-  // -----------------------------
   const txnid = 'txn_' + Date.now();
-
   const baseUrl = config.appBaseUrl;
 
   const formData = buildPayuFormData({
@@ -207,13 +172,10 @@ export const initiatePayment = async (planId, storeId) => {
     furl: `${baseUrl}/api/subscription/verify-payment`,
     udf1: plan._id?.toString() || '',
     udf2: store._id?.toString() || '',
-    udf3: referral ? 'referral' : 'normal',
+    udf3: isTopup ? 'topup' : referral ? 'referral' : 'normal',
     udf4: walletUsed.toString(),
   });
 
-  // -----------------------------
-  // Save Payment
-  // -----------------------------
   await Payment.create({
     store: storeId,
     amount: amountWithGst,
@@ -230,202 +192,101 @@ export const initiatePayment = async (planId, storeId) => {
     txnid,
     paymentUrl,
     formData,
-    debug: {
-      basePrice,
-      discount,
-      walletUsed,
-      payableAmount,
-      gstAmount,
-      amountWithGst,
-      walletBalance: currentWallet,
-    },
+    debug: { basePrice, discount, walletUsed, payableAmount, gstAmount, amountWithGst, walletBalance: currentWallet },
   };
 };
 
 export const verifyAndCreateSubscription = async (paymentResponse) => {
-  try {
-    if (paymentResponse.status !== 'success') {
-      await Payment.findOneAndUpdate(
-        { transactionId: paymentResponse.txnid },
-        {
-          $set: {
-            status: 'failed',
-            notes: paymentResponse.error_Message,
-          },
-        }
-      );
+  const paymentDoc = await Payment.findOne({ transactionId: paymentResponse.txnid });
+  if (!paymentDoc) throw new ApiError(400, 'Payment not found with transaction ID.');
 
-      return null;
-    }
+  // same callback dubar ashle notun subscription hobe na
+  if (paymentDoc.status === 'success') return Subscription.findById(paymentDoc.subscription);
 
-    const paymentType = paymentResponse.udf3 || 'subscription';
-    let subscription;
-
-    // -----------------------------
-    // TOPUP FLOW
-    // -----------------------------
-    if (paymentType === 'topup') {
-      const storeId = paymentResponse.udf2;
-
-      const activeSubscription = await getCurrentSubscription(storeId);
-
-      if (!activeSubscription || activeSubscription.price === 0) {
-        throw new ApiError(400, 'Cannot topup without active subscription or free plan');
-      }
-
-      subscription = await applyTopUp(activeSubscription._id, paymentResponse.udf1);
-    }
-
-    // -----------------------------
-    // NORMAL PLAN PURCHASE
-    // -----------------------------
-    else {
-      const storeId = new mongoose.Types.ObjectId(paymentResponse.udf2);
-
-      subscription = await createSubscription({
-        planId: paymentResponse.udf1,
-        storeId: storeId,
-      });
-
-      await resetUsage(subscription._id);
-
-      // -----------------------------
-      // Get Payment Document
-      // -----------------------------
-      const paymentDoc = await Payment.findOne({
-        transactionId: paymentResponse.txnid,
-      });
-
-      console.log('PAYMENT DOC:', paymentDoc);
-
-      const walletUsed = Number(paymentDoc?.walletUsed || 0);
-
-      console.log('Wallet Used:', walletUsed);
-
-      // -----------------------------
-      // Wallet Deduction
-      // -----------------------------
-      if (walletUsed > 0) {
-        await WalletTransaction.create({
-          store: storeId,
-          amount: walletUsed,
-          type: 'debit',
-          source: 'plan',
-        });
-
-        let remainingAmount = walletUsed;
-
-        const credits = await WalletTransaction.find({
-          store: storeId,
-          type: 'credit',
-          isExpiry: false,
-        }).sort({ createdAt: 1 });
-
-        console.log('Wallet credits found:', credits.length);
-
-        for (const credit of credits) {
-          if (remainingAmount <= 0) break;
-
-          if (credit.amount <= remainingAmount) {
-            remainingAmount -= credit.amount;
-
-            credit.amount = 0;
-            credit.isExpiry = true;
-          } else {
-            credit.amount -= remainingAmount;
-            remainingAmount = 0;
-          }
-
-          await credit.save();
-        }
-
-        console.log('Wallet deduction completed. Remaining wallet:', remainingAmount);
-      }
-
-      console.log('Checking referral for store:', storeId);
-
-      // -----------------------------
-      // Referral Reward Logic
-      // -----------------------------
-      const referral = await Referral.findOne({
-        referredStore: storeId,
-        rewardStatus: 'pending',
-      });
-
-      if (referral) {
-        const settings = await ReferralSettings.findOne({ isActive: true });
-
-        if (settings) {
-          const expiryDate = new Date(referral.createdAt.getTime() + settings.validityDays * 24 * 60 * 60 * 1000);
-
-          if (new Date() <= expiryDate) {
-            await WalletTransaction.create({
-              store: referral.referrerStore,
-              amount: settings.senderAmount,
-              type: 'credit',
-              source: 'referral',
-              referralId: referral._id,
-            });
-
-            referral.senderReward = settings.senderAmount;
-            referral.receiverReward = settings.receiverAmount;
-            referral.planId = paymentResponse.udf1;
-            referral.rewardStatus = 'completed';
-            referral.rewardAppliedAt = new Date();
-
-            await referral.save();
-          } else {
-            referral.rewardStatus = 'expired';
-            await referral.save();
-          }
-        }
-      }
-    }
-
-    // -----------------------------
-    // Update Payment Status
-    // -----------------------------
-    const payment = await Payment.findOneAndUpdate(
-      { transactionId: paymentResponse.txnid },
-      {
-        $set: {
-          subscription: subscription._id,
-          status: 'success',
-          paidAt: new Date(),
-          method: `PayU - ${paymentResponse.mode}`,
-        },
-      },
-      { new: true }
-    );
-
-    if (!payment) {
-      await Subscription.findByIdAndDelete(subscription._id);
-
-      throw new ApiError(400, 'Payment Verification Failed!', [{ message: 'Payment not found with transaction ID.' }]);
-    }
-
-    await UserTracking.findOneAndUpdate(
-      {
-        storeId: subscription.store,
-      },
-      {
-        $set: {
-          planPurchased: true,
-
-          planPurchasedAt: new Date(),
-
-          currentStage: 'plan_purchased',
-        },
-      },
-      {
-        new: true,
-      }
-    );
-
-    return subscription;
-  } catch (error) {
-    throw error;
+  if (paymentResponse.status !== 'success') {
+    paymentDoc.status = 'failed';
+    paymentDoc.notes = paymentResponse.error_Message;
+    await paymentDoc.save();
+    return null;
   }
+
+  const planId = paymentResponse.udf1;
+  const storeId = new mongoose.Types.ObjectId(paymentResponse.udf2);
+  let subscription;
+
+  if (paymentResponse.udf3 === 'topup') {
+    const active = await getCurrentSubscription(storeId);
+    if (!active || active.price === 0) throw new ApiError(400, 'Cannot topup without active paid subscription');
+    subscription = await applyTopUp(active._id, planId);
+  } else {
+    subscription = await createSubscription({ planId, storeId });
+    await resetUsage(subscription._id);
+
+    const walletUsed = Number(paymentDoc.walletUsed || 0);
+    if (walletUsed > 0) {
+      await WalletTransaction.create({ store: storeId, amount: walletUsed, type: 'debit', source: 'plan' });
+
+      let remaining = walletUsed;
+      const credits = await WalletTransaction.find({ store: storeId, type: 'credit', isExpiry: false }).sort({
+        createdAt: 1,
+      });
+
+      for (const credit of credits) {
+        if (remaining <= 0) break;
+        if (credit.amount <= remaining) {
+          remaining -= credit.amount;
+          credit.amount = 0;
+          credit.isExpiry = true;
+        } else {
+          credit.amount -= remaining;
+          remaining = 0;
+        }
+        await credit.save();
+      }
+    }
+
+    const referral = await Referral.findOne({ referredStore: storeId, rewardStatus: 'pending' });
+    const settings = referral && (await ReferralSettings.findOne({ isActive: true }));
+
+    if (referral && settings) {
+      const expiryDate = new Date(referral.createdAt.getTime() + settings.validityDays * 24 * 60 * 60 * 1000);
+
+      if (new Date() <= expiryDate) {
+        await WalletTransaction.create({
+          store: referral.referrerStore,
+          amount: settings.senderAmount,
+          type: 'credit',
+          source: 'referral',
+          referralId: referral._id,
+        });
+        referral.senderReward = settings.senderAmount;
+        referral.receiverReward = settings.receiverAmount;
+        referral.planId = planId;
+        referral.rewardStatus = 'completed';
+        referral.rewardAppliedAt = new Date();
+      } else {
+        referral.rewardStatus = 'expired';
+      }
+      await referral.save();
+    }
+  }
+
+  // AI credit wallet e joma
+  const plan = await Plan.findById(planId);
+  await grantAiCredit({ storeId, rupees: plan?.ai?.credit, ref: `payu:${paymentResponse.txnid}` });
+
+  paymentDoc.subscription = subscription._id;
+  paymentDoc.status = 'success';
+  paymentDoc.paidAt = new Date();
+  paymentDoc.method = `PayU - ${paymentResponse.mode}`;
+  await paymentDoc.save();
+
+  await UserTracking.findOneAndUpdate(
+    { storeId: subscription.store },
+    { $set: { planPurchased: true, planPurchasedAt: new Date(), currentStage: 'plan_purchased' } }
+  );
+
+  return subscription;
 };
 
 export const getCurrentSubscription = async (storeId) => {
@@ -655,7 +516,7 @@ export const getUserSubscriptionDetails = async (userId) => {
 };
 
 export const storeHasFeature = async (storeId, featureKey) => {
-  const sub = await getCurrentSubscription(storeId); 
+  const sub = await getCurrentSubscription(storeId);
   if (!sub) return false;
   return Boolean(sub.enabledFeatures?.[featureKey] ?? sub.plan?.enabledFeatures?.[featureKey] ?? false);
 };

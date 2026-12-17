@@ -26,6 +26,7 @@ router
   .get(invoiceController.getInvoices);
 router.route('/id/:id').get(invoiceController.getInvoiceById).put(invoiceController.updateInvoice);
 router.route('/last').get(invoiceController.getLastInvoice);
+router.get('/ai-credit', invoiceController.getAiCredit);
 router.post('/voice-parse', checkActiveSubscription, upload.single('audio'), invoiceController.parseVoiceInvoice);
 router.post('/image-parse', checkActiveSubscription, imageUpload.single('image'), invoiceController.parseImageInvoice);
 router.get('/product-wise', requireFeature('reports'), invoiceController.getProductWiseInvoices);

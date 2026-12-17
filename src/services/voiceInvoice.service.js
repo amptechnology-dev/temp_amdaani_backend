@@ -4,6 +4,7 @@ import { Invoice } from '../models/invoice.model.js';
 import { Store } from '../models/store.model.js';
 import { Customer } from '../models/customer.model.js';
 import { ApiError } from '../utils/responseHandler.js';
+import { runWithAiCredit } from './aiCredit.service.js';
 
 const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 const round3 = (n) => Math.round(n * 1000) / 1000;
@@ -180,7 +181,7 @@ ${PAYMENT_RULES}`;
 // [{ text }, { inlineData: { mimeType, data } }]
 // Exported because voiceNavigation.service.js also uses it (text only)
 // ======================================================================
-export const callAI = async (system, user, timeout = 15000, model = TEXT_MODEL) => {
+export const callAI = async (system, user, timeout = 15000, model = TEXT_MODEL, onUsage = null) => {
   const parts = typeof user === 'string' ? [{ text: user }] : user;
   let content = '';
 
@@ -199,6 +200,8 @@ export const callAI = async (system, user, timeout = 15000, model = TEXT_MODEL) 
         maxContentLength: Infinity,
       }
     );
+    // JSON parse fail holeo token khoroch hoyeche, tai age report
+    onUsage?.(res.data?.usageMetadata, model);
     content = (res.data?.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('');
   } catch (err) {
     const status = err.response?.status;
@@ -734,11 +737,7 @@ const draftFromAI = async (store, userId, products, customers, ai) => {
   };
 };
 
-// ======================================================================
-// 1) Audio -> invoice draft
-// file = multer file { buffer, mimetype, originalname, size }
-// ======================================================================
-export const buildVoiceDraft = async (storeId, userId, file) => {
+export const buildVoiceDraft = async (storeId, userId, file, subscription) => {
   const t0 = Date.now();
   const mimeType = audioMime(file);
   const { store, products, customers } = await loadContext(storeId);
@@ -748,20 +747,22 @@ export const buildVoiceDraft = async (storeId, userId, file) => {
     { inlineData: { mimeType, data: file.buffer.toString('base64') } },
   ];
 
-  const ai = await callAI(buildAudioPrompt(products, customers), parts, 30000, AUDIO_MODEL);
+  const { result: ai, billing } = await runWithAiCredit({
+    storeId,
+    userId,
+    subscription,
+    feature: 'voice',
+    call: (onUsage) => callAI(buildAudioPrompt(products, customers), parts, 30000, AUDIO_MODEL, onUsage),
+  });
   console.log(`[voice] AI: ${Date.now() - t0}ms | ${mimeType} ${file.size} bytes =>`, JSON.stringify(ai));
 
   const draft = await draftFromAI(store, userId, products, customers, ai);
   console.log(`[voice] total: ${Date.now() - t0}ms`);
 
-  return { transcript: String(ai.transcript || ''), ...draft };
+  return { transcript: String(ai.transcript || ''), ...draft, aiBilling: billing };
 };
 
-// ======================================================================
-// 2) Image -> invoice draft
-// file = multer file { buffer, mimetype, originalname, size }
-// ======================================================================
-export const buildImageDraft = async (storeId, userId, file) => {
+export const buildImageDraft = async (storeId, userId, file, subscription) => {
   const t0 = Date.now();
   const mimeType = imageMime(file);
   const { store, products, customers } = await loadContext(storeId);
@@ -771,11 +772,17 @@ export const buildImageDraft = async (storeId, userId, file) => {
     { text: 'Read this order image and convert it to JSON.' },
   ];
 
-  const ai = await callAI(buildImagePrompt(products, customers), parts, 40000, IMAGE_MODEL);
+  const { result: ai, billing } = await runWithAiCredit({
+    storeId,
+    userId,
+    subscription,
+    feature: 'image',
+    call: (onUsage) => callAI(buildImagePrompt(products, customers), parts, 40000, IMAGE_MODEL, onUsage),
+  });
   console.log(`[image] AI: ${Date.now() - t0}ms | ${mimeType} ${file.size} bytes =>`, JSON.stringify(ai));
 
   const draft = await draftFromAI(store, userId, products, customers, ai);
   console.log(`[image] total: ${Date.now() - t0}ms`);
 
-  return { extractedText: String(ai.extractedText || ''), ...draft };
+  return { extractedText: String(ai.extractedText || ''), ...draft, aiBilling: billing };
 };

@@ -12,7 +12,7 @@ const optionalMobile = () =>
 export const createCustomerSchema = {
   body: yup.object().shape({
     name: yup.string().trim().max(255, 'Customer name must be at most 255 characters'),
-    mobile: optionalMobile(), // mobile is optional now (customers can be created from a voice order with only a name)
+    mobile: optionalMobile(), 
     address: yup.string().trim().max(150),
     deliveryAddress: yup.string().trim().max(150),
     city: yup.string().trim().max(50),

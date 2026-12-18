@@ -19,8 +19,8 @@ const vendorSchema = new mongoose.Schema(
     },
     mobile: {
       type: String,
-      required: true,
       trim: true,
+      set: (v) => String(v ?? '').trim() || undefined,
     },
     address: {
       type: String,
@@ -64,5 +64,7 @@ const vendorSchema = new mongoose.Schema(
 vendorSchema.index({ store: 1, mobile: 1 }, { unique: true, sparse: true });
 vendorSchema.index({ store: 1, name: 1 });
 vendorSchema.plugin(aggregatePaginate);
+vendorSchema.index({ store: 1, mobile: 1 }, { unique: true, partialFilterExpression: { mobile: { $type: 'string' } } });
+vendorSchema.index({ store: 1, name: 1 });
 
 export const Vendor = mongoose.model('Vendor', vendorSchema);

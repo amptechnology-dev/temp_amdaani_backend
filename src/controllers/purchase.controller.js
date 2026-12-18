@@ -16,6 +16,7 @@ import {
 import mongoose from 'mongoose';
 import { Purchase } from '../models/purchase.model.js';
 import { parseTimestampRange } from '../utils/dateRange.js';
+import { buildPurchaseVoiceDraft, buildPurchaseImageDraft } from '../services/voicePurchase.service.js';
 
 export const createPurchase = expressAsyncHandler(async (req, res) => {
   req.body.store = req.user.store;
@@ -368,4 +369,18 @@ export const getCancelledPurchaseReport = expressAsyncHandler(async (req, res) =
   });
 
   return new ApiResponse(200, report, 'Cancelled purchase report fetched successfully').send(res);
+});
+
+export const parseVoicePurchase = expressAsyncHandler(async (req, res) => {
+  if (!req.file?.buffer?.length) throw new ApiError(400, 'Audio file is required (field name: audio)');
+
+  const draft = await buildPurchaseVoiceDraft(req.user.store, req.user.id, req.file, req.subscription);
+  return new ApiResponse(200, draft, 'Draft ready').send(res);
+});
+
+export const parseImagePurchase = expressAsyncHandler(async (req, res) => {
+  if (!req.file?.buffer?.length) throw new ApiError(400, 'Image file is required (field name: image)');
+
+  const draft = await buildPurchaseImageDraft(req.user.store, req.user.id, req.file, req.subscription);
+  return new ApiResponse(200, draft, 'Draft ready').send(res);
 });

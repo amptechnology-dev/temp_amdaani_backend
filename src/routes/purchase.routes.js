@@ -4,6 +4,10 @@ import validate from '../middlewares/validate.middleware.js';
 import * as purchaseSchema from '../validations/purchase.validation.js';
 import { authenticate } from '../middlewares/auth.middleware.js';
 import { checkActiveSubscription } from '../middlewares/subscription.middleware.js';
+import multer from 'multer';
+
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
+const imageUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 8 * 1024 * 1024 } });
 
 const router = Router();
 
@@ -32,5 +36,7 @@ router.get('/report', purchaseController.getPurchasesReport);
 router.get('/vendor-wise-report', purchaseController.getVendorWisePurchaseReport);
 router.put('/payment/:paymentId/reverse', purchaseController.reversePurchasePayment);
 router.get('/cancelled-report', purchaseController.getCancelledPurchaseReport);
+router.post('/voice-parse', checkActiveSubscription, upload.single('audio'), purchaseController.parseVoicePurchase);
+router.post('/image-parse', checkActiveSubscription, imageUpload.single('image'), purchaseController.parseImagePurchase);
 
 export default router;

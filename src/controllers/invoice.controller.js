@@ -867,8 +867,12 @@ export const getAiCredit = expressAsyncHandler(async (req, res) => {
 
 export const voiceNavigate = expressAsyncHandler(async (req, res) => {
   const text = String(req.body?.text || '').trim();
-  if (!text || text.length > 300) throw new ApiError(400, 'Text is required (max 300 characters)');
+  const hasAudio = Boolean(req.file?.buffer?.length);
 
-  const result = await resolveVoiceNavigation(text);
+  if (!hasAudio && (!text || text.length > 300)) {
+    throw new ApiError(400, 'Audio file (field: audio) or text (max 300 characters) is required');
+  }
+
+  const result = await resolveVoiceNavigation({ text, file: req.file });
   return new ApiResponse(200, result, result.found ? 'Navigation ready' : 'Please clarify').send(res);
 });

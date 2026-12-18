@@ -1,185 +1,97 @@
-import { callAI } from './voiceInvoice.service.js';
+import { callAI, audioMime, AUDIO_MODEL, TEXT_MODEL } from './voiceCommon.service.js';
 
 // ======================================================================
-// Screens  (path gulo tomar frontend route onujayi change koro)
-// strong = ei screen er dorkari keyword (weight 3)
-// weak   = sahayyo keyword (weight 1)
-// dates  = true hole "this month" ityadi theke from/to pathano hobe
+// Screens = route names of the mobile app (Amdaani navigation guide)
+// t = title, d = meaning (for the AI)
+// tab   = lives inside MainTabs -> navigate('MainTabs', { screen: key })
+// plan  = the app checks the store plan before opening it
+// dates = accepts period / from / to
 // ======================================================================
-const REPORT_WORDS = ['report', 'reports', 'রিপোর্ট', 'রিপোট', 'रिपोर्ट', 'hisab', 'হিসাব', 'हिसाब'];
-const GST_WORDS = ['gst', 'জিএসটি', 'जीएसटी'];
-
 const SCREENS = {
-  sales_report: {
-    path: '/reports/gst-sales',
-    dates: true,
-    feature: 'reports',
-    title: { en: 'Sales Report', bn: 'বিক্রয় রিপোর্ট', hi: 'बिक्री रिपोर्ट' },
-    ai: 'GST sales report (sale report, bikri report)',
-    strong: ['sale', 'sales', 'sell', 'sold', 'bikri', 'bikroy', 'বিক্রি', 'বিক্রয়', 'बिक्री'],
-    weak: [...REPORT_WORDS, ...GST_WORDS],
-  },
-  purchase_report: {
-    path: '/reports/gst-purchase',
-    dates: true,
-    feature: 'reports',
-    title: { en: 'Purchase Report', bn: 'ক্রয় রিপোর্ট', hi: 'खरीद रिपोर्ट' },
-    ai: 'GST purchase report (purchase report, kharid report)',
-    strong: ['purchase', 'buy', 'bought', 'kena', 'kharid', 'khareed', 'ক্রয়', 'কেনা', 'কেনাকাটা', 'खरीद', 'खरीदारी'],
-    weak: [...REPORT_WORDS, ...GST_WORDS],
-  },
-  profit_loss: {
-    path: '/reports/profit-loss',
-    dates: true,
-    feature: 'reports',
-    title: { en: 'Profit & Loss', bn: 'লাভ-ক্ষতি', hi: 'मुनाफा-नुकसान' },
-    ai: 'Profit and loss report',
-    strong: ['profit', 'loss', 'pnl', 'nafa', 'labh', 'lav', 'লাভ', 'ক্ষতি', 'মুনাফা', 'मुनाफा', 'नफा', 'फायदा', 'नुकसान'],
-    weak: REPORT_WORDS,
-  },
-  stock_report: {
-    path: '/reports/stock',
-    dates: false,
-    feature: 'reports',
-    title: { en: 'Stock Report', bn: 'স্টক রিপোর্ট', hi: 'स्टॉक रिपोर्ट' },
-    ai: 'Item stock / inventory report',
-    strong: ['stock', 'inventory', 'স্টক', 'মজুত', 'स्टॉक', 'स्टाक'],
-    weak: REPORT_WORDS,
-  },
-  product_wise: {
-    path: '/reports/product-wise',
-    dates: true,
-    feature: 'reports',
-    title: { en: 'Product Wise Report', bn: 'প্রোডাক্ট ওয়াইজ রিপোর্ট', hi: 'प्रोडक्ट वाइज रिपोर्ट' },
-    ai: 'Product wise / item wise sales report',
-    strong: ['product wise', 'item wise', 'productwise', 'itemwise', 'প্রোডাক্ট ওয়াইজ', 'आइटम वाइज', 'प्रोडक्ट वाइज'],
-    weak: REPORT_WORDS,
-  },
-  customer_report: {
-    path: '/reports/customer-wise',
-    dates: true,
-    feature: 'reports',
-    title: { en: 'Customer Report', bn: 'কাস্টমার রিপোর্ট', hi: 'कस्टमर रिपोर्ट' },
-    ai: 'Customer wise report',
-    strong: ['customer', 'customers', 'customerwise', 'কাস্টমার', 'গ্রাহক', 'कस्टमर', 'ग्राहक'],
-    weak: REPORT_WORDS,
-  },
-  due_collection: {
-    path: '/reports/due-collection',
-    dates: true,
-    feature: 'reports',
-    title: { en: 'Due Collection', bn: 'বাকি আদায়', hi: 'बकाया वसूली' },
-    ai: 'Due / outstanding collection report (baki)',
-    strong: ['due', 'dues', 'baki', 'bakir', 'outstanding', 'pending', 'collection', 'বাকি', 'বকেয়া', 'बकाया', 'बाकी', 'उधार', 'उधारी'],
-    weak: REPORT_WORDS,
-  },
-  cancelled_report: {
-    path: '/reports/cancelled',
-    dates: true,
-    feature: 'reports',
-    title: { en: 'Cancelled Sales', bn: 'বাতিল বিক্রয়', hi: 'रद्द बिक्री' },
-    ai: 'Cancelled invoices / sales report',
-    strong: ['cancel', 'cancelled', 'canceled', 'cancellation', 'বাতিল', 'ক্যান্সেল', 'ক্যানসেল', 'रद्द', 'कैंसिल'],
-    weak: REPORT_WORDS,
-  },
-  transactions: {
-    path: '/transactions',
-    dates: true,
-    feature: null,
-    title: { en: 'Transactions', bn: 'লেনদেন', hi: 'लेनदेन' },
-    ai: 'Payment transactions list',
-    strong: ['transaction', 'transactions', 'payment', 'payments', 'লেনদেন', 'ট্রানজ্যাকশন', 'पेमेंट', 'भुगतान', 'लेनदेन', 'ट्रांजैक्शन'],
-    weak: [],
-  },
-  create_invoice: {
-    path: '/invoices/create',
-    dates: false,
-    feature: null,
-    title: { en: 'New Invoice', bn: 'নতুন ইনভয়েস', hi: 'नया इनवॉइस' },
-    ai: 'Create a new invoice / bill',
-    strong: [
-      'new invoice', 'create invoice', 'new bill', 'create bill', 'bill banao', 'invoice banao',
-      'নতুন বিল', 'নতুন ইনভয়েস', 'বিল বানাও', 'नया बिल', 'बिल बनाओ', 'नया इनवॉइस',
-    ],
-    weak: [],
-  },
+  // ---- tabs ----
+  Dashboard: { t: 'Dashboard', d: 'home / dashboard / business summary', tab: true },
+  Invoice: { t: 'Invoices', d: 'list of all invoices / bills / sales entries', tab: true },
+  Menu: { t: 'Menu', d: 'main menu / more options', tab: true },
+
+  // ---- quick actions ----
+  NewSale: { t: 'New Sale', d: 'create a new sale / bill / invoice (bill banao, sale koro)' },
+  AddItem: { t: 'Add Item', d: 'add a new product / item' },
+  Purchase: { t: 'New Purchase', d: 'create a new purchase / buy entry (kena, kharid)', plan: true },
+  AddParty: { t: 'Add Party', d: 'add a new customer / party' },
+  AddVendor: { t: 'Add Vendor', d: 'add a new vendor / supplier', plan: true },
+  VoiceInvoice: { t: 'Voice Invoice', d: 'make a bill by speaking' },
+  NewOrder: { t: 'New Order', d: 'create a new order' },
+  Orders: { t: 'Orders', d: 'list of orders' },
+  PendingOrders: { t: 'Pending Orders', d: 'orders that are still pending' },
+  Quotations: { t: 'Quotations', d: 'quotations / estimates list' },
+
+  // ---- lists ----
+  Itemlist: { t: 'Items', d: 'list of products / items' },
+  Stocks: { t: 'Stocks', d: 'stock list / current stock of items', plan: true },
+  PartyList: { t: 'Parties', d: 'list of customers / parties' },
+  VendorList: { t: 'Vendors', d: 'list of vendors / suppliers', plan: true },
+  Expenses: { t: 'Expenses', d: 'expenses list / kharcha', dates: true },
+  Transactions: { t: 'Transactions', d: 'sale and purchase transactions / payments received and paid', plan: true, dates: true },
+  AllTransactions: { t: 'All Transactions', d: 'all recent transactions', dates: true },
+
+  // ---- reports ----
+  Report: { t: 'Reports', d: 'reports menu (only when no specific report is named)', plan: true },
+  SalesReport: { t: 'Sales Report', d: 'sales report / bikri report / sale hisab', plan: true, dates: true },
+  PurchaseReport: { t: 'Purchase Report', d: 'purchase report / kena / kharid report', plan: true, dates: true },
+  ProfitLossReport: { t: 'Profit & Loss', d: 'profit and loss report / labh loss', plan: true, dates: true },
+  GstReport: { t: 'GST Report', d: 'GST / tax report', plan: true, dates: true },
+  StockReport: { t: 'Stock Report', d: 'stock / inventory report', plan: true },
+  BatchStockReport: { t: 'Batch Stock Report', d: 'stock report by batch', plan: true },
+  ExpiryReport: { t: 'Expiry Report', d: 'items about to expire / expiry report', plan: true },
+  ProductReport: { t: 'Product Report', d: 'product report', plan: true, dates: true },
+  ProductWiseSalesReport: { t: 'Product Wise Sales', d: 'product wise / item wise sales report', plan: true, dates: true },
+  ExpenseHeadReport: { t: 'Expense Head Report', d: 'expense head wise report', plan: true, dates: true },
+  CancelledSalesReport: { t: 'Cancelled Sales', d: 'cancelled sales / cancelled invoices report', plan: true, dates: true },
+  CancelledPurchaseReport: { t: 'Cancelled Purchases', d: 'cancelled purchases report', plan: true, dates: true },
+  SundryDebtorsReport: { t: 'Sundry Debtors', d: 'money customers still owe us / receivable / due to receive / baki pabo', plan: true },
+  SundryCreditorsReport: { t: 'Sundry Creditors', d: 'money we still owe vendors / payable / due to pay / baki dibo', plan: true },
+
+  // ---- account ----
+  Settings: { t: 'Settings', d: 'app and store settings' },
+  Profile: { t: 'Profile', d: 'my profile' },
+  UserList: { t: 'Users', d: 'staff / users list', plan: true },
+  UserActivity: { t: 'User Activity', d: 'activity of staff / users', plan: true },
+  Pricings: { t: 'Plans', d: 'subscription plans / pricing / upgrade' },
+  ActivePlanDetails: { t: 'My Plan', d: 'details of my active plan' },
+  AIWallet: { t: 'AI Wallet', d: 'AI credit / AI wallet balance' },
+  PrintPreference: { t: 'Print Settings', d: 'invoice print layout settings' },
+  SwitchStore: { t: 'Switch Store', d: 'change / switch the store' },
+  Help: { t: 'Help', d: 'help and support' },
+  Tutorial: { t: 'Tutorial', d: 'tutorials / how to use' },
+  Feedback: { t: 'Feedback', d: 'send feedback' },
 };
 
-const DEFAULT_OPTIONS = ['sales_report', 'purchase_report', 'profit_loss', 'stock_report'];
-
-// ======================================================================
-// Language / messages
-// ======================================================================
-const scriptLang = (t) =>
-  /[\u0980-\u09FF]/.test(t || '') ? 'bn' : /[\u0900-\u097F]/.test(t || '') ? 'hi' : 'en';
-
-const T = {
-  bn: {
-    open: (s) => `${s} খুলছি।`,
-    which: (names) => `কোনটা খুলব? ${names}?`,
-    or: 'নাকি',
-    none: 'কোন পেজ বুঝতে পারিনি। যেমন বলুন: সেলস রিপোর্ট বা পারচেজ রিপোর্ট।',
-  },
-  hi: {
-    open: (s) => `${s} खोल रहे हैं।`,
-    which: (names) => `कौन सा खोलूँ? ${names}?`,
-    or: 'या',
-    none: 'कौन सा पेज है समझ नहीं आया। जैसे बोलिए: सेल्स रिपोर्ट या परचेज रिपोर्ट।',
-  },
-  en: {
-    open: (s) => `Opening ${s}.`,
-    which: (names) => `Which one should I open? ${names}?`,
-    or: 'or',
-    none: "I couldn't understand which page. Try saying: sales report or purchase report.",
-  },
-};
-
-const joinNames = (names, or) =>
-  names.length < 2 ? names[0] || '' : `${names.slice(0, -1).join(', ')} ${or} ${names[names.length - 1]}`;
-
-// ======================================================================
-// Text matching
-// ======================================================================
-const clean = (s) => String(s || '').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim();
-const isLatin = (s) => /^[a-z0-9 ]+$/i.test(s);
-
-// Latin: whole word (4+ char hole prefix o cholbe: sale -> sales)
-// Bengali/Hindi: suffix lege thake (বিক্রির, रिपोर्टटा) tai substring
-const has = (text, tokens, kw) => {
-  const k = clean(kw);
-  if (!k) return false;
-  if (k.includes(' ')) return text.includes(k);
-  if (isLatin(k)) return tokens.some((t) => t === k || (k.length >= 4 && t.startsWith(k)));
-  return text.includes(k);
-};
-
-const countHits = (text, tokens, list) => list.filter((kw) => has(text, tokens, kw)).length;
-
-// ======================================================================
-// Date period (IST)
-// ======================================================================
+const DEFAULT_OPTIONS = ['SalesReport', 'PurchaseReport', 'NewSale', 'Purchase'];
 const PERIODS = [
-  // lombaa/specific agey, tarpor chhoto
-  ['financial_year', ['financial year', 'fy', 'আর্থিক বছর', 'वित्त वर्ष']],
-  ['last_year', ['last year', 'gato bochor', 'গত বছর', 'पिछले साल', 'पिछला साल']],
-  ['this_year', ['this year', 'ei bochor', 'is saal', 'এই বছর', 'इस साल', 'इस वर्ष']],
-  ['last_month', ['last month', 'previous month', 'pichle mahine', 'gato mash', 'gato mas', 'গত মাস', 'पिछले महीने', 'पिछला महीना']],
-  ['this_month', ['this month', 'current month', 'is mahine', 'ei mash', 'ei mas', 'এই মাস', 'इस महीने', 'इस माह']],
-  ['last_week', ['last week', 'pichle hafte', 'gato saptaho', 'গত সপ্তাহ', 'पिछले हफ्ते', 'पिछले सप्ताह']],
-  ['this_week', ['this week', 'is hafte', 'ei saptaho', 'এই সপ্তাহ', 'इस हफ्ते', 'इस सप्ताह']],
-  ['yesterday', ['yesterday', 'gotokal', 'gatokal', 'গতকাল', 'बीते कल']],
-  ['today', ['today', 'aaj', 'আজ', 'आज']],
+  'today',
+  'yesterday',
+  'this_week',
+  'last_week',
+  'this_month',
+  'last_month',
+  'this_year',
+  'last_year',
+  'financial_year',
 ];
 
+// ======================================================================
+// Dates (India time)
+// ======================================================================
 const mk = (y, m, d) => new Date(Date.UTC(y, m, d));
 const fmt = (d) => d.toISOString().slice(0, 10);
+const istNow = () => new Date(Date.now() + 330 * 60 * 1000);
 
 const rangeFor = (period) => {
-  const n = new Date(Date.now() + 330 * 60 * 1000); // IST
+  const n = istNow();
   const y = n.getUTCFullYear();
   const m = n.getUTCMonth();
   const d = n.getUTCDate();
-  const monOffset = (n.getUTCDay() + 6) % 7; // week Monday theke
+  const monOffset = (n.getUTCDay() + 6) % 7; // week starts on Monday
 
   switch (period) {
     case 'today': return [mk(y, m, d), mk(y, m, d)];
@@ -198,93 +110,97 @@ const rangeFor = (period) => {
   }
 };
 
-const detectPeriod = (text, tokens) => {
-  for (const [period, words] of PERIODS) {
-    if (words.some((w) => has(text, tokens, w))) {
-      const r = rangeFor(period);
-      return r ? { period, from: fmt(r[0]), to: fmt(r[1]) } : null;
-    }
+const isoDate = (s) => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(s || ''))) return null;
+  const d = new Date(`${s}T00:00:00Z`);
+  return Number.isNaN(d.getTime()) ? null : String(s);
+};
+
+// { period, from, to } or null
+const readRange = (ai) => {
+  if (PERIODS.includes(ai.period)) {
+    const r = rangeFor(ai.period);
+    if (r) return { period: ai.period, from: fmt(r[0]), to: fmt(r[1]) };
+  }
+
+  let from = isoDate(ai.from);
+  let to = isoDate(ai.to);
+  if (from && !to) to = from;
+  if (!from && to) from = to;
+  if (from && to) {
+    if (from > to) [from, to] = [to, from];
+    return { period: null, from, to };
   }
   return null;
 };
 
 // ======================================================================
-// AI fallback (shudhu confuse hole)
+// Prompt
 // ======================================================================
-const pickByAI = async (text, keys) => {
-  try {
-    const list = keys.map((k) => `${k}: ${SCREENS[k].ai}`).join('\n');
-    const ai = await callAI(
-      `A shopkeeper said (Bengali, Hindi or English) which screen of a billing app to open.
-Screens:
+const buildPrompt = () => {
+  const list = Object.entries(SCREENS)
+    .map(([key, s]) => `- ${key}: ${s.d}`)
+    .join('\n');
+
+  return `You are the voice navigator of a billing app for Indian shopkeepers. The user speaks or writes in Bengali, Hindi, English or a mix of them. Decide which screen of the app they want to open.
+Today in India is ${fmt(istNow())}.
+
+Screens (key: meaning):
 ${list}
-Return ONLY JSON: {"screen":"<key or null>"}. Use null if unclear or if several screens could match.`,
-      text,
-      8000
-    );
-    return keys.includes(ai.screen) ? ai.screen : null;
-  } catch {
-    return null;
-  }
+
+Return ONLY JSON: {"transcript":"","screen":null,"alternatives":[],"period":null,"from":null,"to":null}
+Rules:
+- "transcript": what you heard, in English letters (for audio only, otherwise "").
+- "screen": exactly one key from the list, or null if it is unclear. Never invent a key.
+- "alternatives": up to 3 other keys when two or more screens could fit. If you cannot decide, set "screen" to null and fill "alternatives".
+- "sale report", "bikri report" -> SalesReport. "purchase report", "kena report", "kharid report" -> PurchaseReport. "profit loss" -> ProfitLossReport. "gst report" -> GstReport. "stock report" -> StockReport. The word "report" alone -> Report.
+- Customers' dues (baki pabo, receivable) -> SundryDebtorsReport. Dues to vendors (baki dibo, payable) -> SundryCreditorsReport.
+- "new bill", "bill banao", "sale koro" -> NewSale. "add product / item" -> AddItem. "new purchase", "kena" -> Purchase. "add customer / party" -> AddParty. "add vendor / supplier" -> AddVendor.
+- "period": one of ${PERIODS.join(', ')}, or null.
+- "from" and "to": YYYY-MM-DD, only when exact dates or a month name are said ("1 November to 15 November", "october"); then "period" must be null.`;
 };
 
 // ======================================================================
-// Main
+// Result
 // ======================================================================
-const buildResult = (lang, key, period) => {
+const buildResult = (key, range, transcript) => {
   const s = SCREENS[key];
-  const title = s.title[lang] || s.title.en;
   return {
     found: true,
-    lang,
-    screen: key,
-    title,
-    path: s.path,
-    feature: s.feature, // frontend e plan/feature check korte chaile
-    params: s.dates && period ? { period: period.period, from: period.from, to: period.to } : {},
+    screen: key, // route name of the mobile app
+    title: s.t,
+    inTabs: Boolean(s.tab), // true -> navigation.navigate('MainTabs', { screen: key })
+    requiresPlan: Boolean(s.plan), // the app checks the store plan before opening
+    params: s.dates && range ? range : {},
     options: [],
-    speak: T[lang].open(title),
+    transcript,
   };
 };
 
-const buildAsk = (lang, keys) => {
-  const options = keys.map((k) => ({ screen: k, title: SCREENS[k].title[lang] || SCREENS[k].title.en }));
-  return {
-    found: false,
-    lang,
-    screen: null,
-    options,
-    speak: T[lang].which(joinNames(options.map((o) => o.title), T[lang].or)),
-  };
-};
+const buildAsk = (keys, transcript) => ({
+  found: false,
+  screen: null,
+  options: keys.slice(0, 4).map((k) => ({ screen: k, title: SCREENS[k].t })),
+  transcript,
+});
 
-export const resolveVoiceNavigation = async (rawText) => {
-  const text = clean(rawText);
-  const tokens = text.split(' ').filter(Boolean);
-  const lang = scriptLang(rawText);
-  const period = detectPeriod(text, tokens);
+// text = typed or already transcribed words | file = multer audio file
+export const resolveVoiceNavigation = async ({ text = '', file = null }) => {
+  const hasAudio = Boolean(file?.buffer?.length);
 
-  // 1) local scoring
-  const scored = Object.entries(SCREENS)
-    .map(([key, s]) => {
-      const strong = countHits(text, tokens, s.strong);
-      const weak = countHits(text, tokens, s.weak);
-      return { key, strong, score: strong * 3 + weak };
-    })
-    .filter((x) => x.strong > 0)
-    .sort((a, b) => b.score - a.score);
+  const user = hasAudio
+    ? [
+        { text: 'Which screen does the user want to open? The audio follows.' },
+        { inlineData: { mimeType: audioMime(file), data: file.buffer.toString('base64') } },
+      ]
+    : String(text);
 
-  // clear winner
-  if (scored.length && (scored.length === 1 || scored[0].score > scored[1].score)) {
-    return buildResult(lang, scored[0].key, period);
-  }
+  const ai = await callAI(buildPrompt(), user, 20000, hasAudio ? AUDIO_MODEL : TEXT_MODEL);
 
-  // 2) tie ba kono strong match nei -> AI
-  const candidates = scored.length ? scored.filter((x) => x.score === scored[0].score).map((x) => x.key) : Object.keys(SCREENS);
-  const aiKey = await pickByAI(rawText, candidates);
-  if (aiKey) return buildResult(lang, aiKey, period);
+  const transcript = String(ai.transcript || (hasAudio ? '' : text)).slice(0, 300);
+  const screen = SCREENS[ai.screen] ? ai.screen : null;
+  if (screen) return buildResult(screen, readRange(ai), transcript);
 
-  // 3) ekhono bujhini -> user ke jiggesh
-  if (scored.length) return buildAsk(lang, candidates.slice(0, 4));
-  return { ...buildAsk(lang, DEFAULT_OPTIONS), speak: T[lang].none };
+  const alternatives = [...new Set(Array.isArray(ai.alternatives) ? ai.alternatives : [])].filter((k) => SCREENS[k]);
+  return buildAsk(alternatives.length ? alternatives : DEFAULT_OPTIONS, transcript);
 };

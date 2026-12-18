@@ -26,6 +26,10 @@ router
 router.route('/users/:id').delete(authorizeRoles(roles.OWNER), storeController.deleteStoreUserById);
 
 router.route('/all').get(authorizeRoles('super-admin'), storeController.getAllStoresWithSubscription);
+router.route('/ai-usage').get(authorizeRoles('super-admin'), storeController.getAiUsage);
+router.route('/ai-usage/:storeId').get(authorizeRoles('super-admin'), storeController.getAiUsageDetails);
+router.route('/ai-usage').get(authorizeRoles('super-admin'), storeController.getAiUsage);
+router.route('/ai-usage/:storeId').get(authorizeRoles('super-admin'), storeController.getAiUsageDetails);
 
 router.route('/financial-years').get(storeController.getStoreFinancialYears);
 

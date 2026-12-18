@@ -31,6 +31,7 @@ const ledgerSchema = new mongoose.Schema(
 
 ledgerSchema.index({ store: 1, createdAt: -1 });
 ledgerSchema.index({ ref: 1 }, { unique: true, sparse: true });
+ledgerSchema.index({ type: 1, createdAt: -1 });
 
 export const AiWallet = mongoose.model('AiWallet', walletSchema);
 export const AiLedger = mongoose.model('AiLedger', ledgerSchema);

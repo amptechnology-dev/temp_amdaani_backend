@@ -246,20 +246,166 @@ export const grantAiCredit = async ({ storeId, rupees, ref }) => {
 export const getAiCreditSummary = async (storeId, subscription) => {
   const wallet = await ensureWallet(storeId);
   const rates = await getAiRates();
-  const history = await AiLedger.find({ store: storeId }).sort({ createdAt: -1 }).limit(20).lean();
 
   return {
     balance: Math.max(0, wallet.balanceMicro) / MICRO,
     freeLeft: freeLeft(wallet, freeConfig(subscription)),
     limits: getLimits(wallet.balanceMicro, rates),
     rates: { audioUnit: rates.audioUnit, audioRate: rates.audioRate, imageRate: rates.imageRate },
-    history: history.map((h) => ({
-      type: h.type,
-      source: h.source,
-      feature: h.feature,
-      amount: h.amountMicro / MICRO,
-      seconds: h.seconds,
-      date: h.createdAt,
+  };
+};
+
+// ───────────────────────── Super admin: usage report ─────────────────────────
+const escapeRegex = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const pageOf = (page, limit) => ({
+  p: Math.max(1, Number(page) || 1),
+  l: Math.min(100, Math.max(1, Number(limit) || 20)),
+});
+
+// Store-wise usage: what users were charged vs our actual Google cost
+export const getAiUsageReport = async ({ startDate, endDate, search, page, limit }) => {
+  const { p, l } = pageOf(page, limit);
+  const q = String(search || '').trim().slice(0, 50);
+
+  const match = { type: 'debit' };
+  if (startDate && endDate) match.createdAt = { $gte: startDate, $lte: endDate };
+
+  const [result] = await AiLedger.aggregate([
+    { $match: match },
+    {
+      $group: {
+        _id: '$store',
+        voiceCount: { $sum: { $cond: [{ $eq: ['$feature', 'voice'] }, 1, 0] } },
+        imageCount: { $sum: { $cond: [{ $eq: ['$feature', 'image'] }, 1, 0] } },
+        freeCount: { $sum: { $cond: [{ $eq: ['$source', 'free'] }, 1, 0] } },
+        audioSeconds: { $sum: { $ifNull: ['$seconds', 0] } },
+        inputTokens: { $sum: { $ifNull: ['$inputTokens', 0] } },
+        outputTokens: { $sum: { $ifNull: ['$outputTokens', 0] } },
+        chargedMicro: { $sum: '$amountMicro' },
+        costMicro: { $sum: '$apiCostMicro' },
+        lastUsedAt: { $max: '$createdAt' },
+      },
+    },
+    {
+      $lookup: {
+        from: 'stores',
+        localField: '_id',
+        foreignField: '_id',
+        as: 'store',
+        pipeline: [{ $project: { name: 1, contactNo: 1 } }],
+      },
+    },
+    { $unwind: { path: '$store', preserveNullAndEmptyArrays: true } },
+    ...(q ? [{ $match: { 'store.name': { $regex: escapeRegex(q), $options: 'i' } } }] : []),
+    {
+      $lookup: {
+        from: 'aiwallets',
+        localField: '_id',
+        foreignField: 'store',
+        as: 'wallet',
+        pipeline: [{ $project: { balanceMicro: 1 } }],
+      },
+    },
+    { $addFields: { balanceMicro: { $ifNull: [{ $arrayElemAt: ['$wallet.balanceMicro', 0] }, 0] } } },
+    { $project: { wallet: 0 } },
+    { $sort: { costMicro: -1 } },
+    {
+      $facet: {
+        docs: [{ $skip: (p - 1) * l }, { $limit: l }],
+        totals: [
+          {
+            $group: {
+              _id: null,
+              stores: { $sum: 1 },
+              voiceCount: { $sum: '$voiceCount' },
+              imageCount: { $sum: '$imageCount' },
+              freeCount: { $sum: '$freeCount' },
+              audioSeconds: { $sum: '$audioSeconds' },
+              inputTokens: { $sum: '$inputTokens' },
+              outputTokens: { $sum: '$outputTokens' },
+              chargedMicro: { $sum: '$chargedMicro' },
+              costMicro: { $sum: '$costMicro' },
+            },
+          },
+        ],
+      },
+    },
+  ]);
+
+  const t = result?.totals?.[0] || {};
+  const total = t.stores || 0;
+
+  return {
+    summary: {
+      stores: total,
+      voiceCount: t.voiceCount || 0,
+      imageCount: t.imageCount || 0,
+      freeCount: t.freeCount || 0,
+      audioSeconds: t.audioSeconds || 0,
+      inputTokens: t.inputTokens || 0,
+      outputTokens: t.outputTokens || 0,
+      charged: (t.chargedMicro || 0) / MICRO,
+      cost: (t.costMicro || 0) / MICRO,
+      profit: ((t.chargedMicro || 0) - (t.costMicro || 0)) / MICRO,
+    },
+    docs: (result?.docs || []).map((d) => ({
+      storeId: d._id,
+      storeName: d.store?.name || 'Unknown store',
+      contactNo: d.store?.contactNo || '',
+      voiceCount: d.voiceCount,
+      imageCount: d.imageCount,
+      freeCount: d.freeCount,
+      audioSeconds: d.audioSeconds,
+      inputTokens: d.inputTokens,
+      outputTokens: d.outputTokens,
+      charged: d.chargedMicro / MICRO,
+      cost: d.costMicro / MICRO,
+      profit: (d.chargedMicro - d.costMicro) / MICRO,
+      balance: Math.max(0, d.balanceMicro) / MICRO,
+      lastUsedAt: d.lastUsedAt,
     })),
+    page: p,
+    limit: l,
+    totalPages: Math.max(1, Math.ceil(total / l)),
+  };
+};
+
+// One store: every AI request with its tokens, charge and actual cost
+export const getAiUsageByStore = async ({ storeId, startDate, endDate, page, limit }) => {
+  if (!mongoose.Types.ObjectId.isValid(storeId)) throw new ApiError(400, 'Invalid store id');
+
+  const { p, l } = pageOf(page, limit);
+  const match = { store: new mongoose.Types.ObjectId(String(storeId)), type: 'debit' };
+  if (startDate && endDate) match.createdAt = { $gte: startDate, $lte: endDate };
+
+  const [rows, total] = await Promise.all([
+    AiLedger.find(match)
+      .sort({ createdAt: -1 })
+      .skip((p - 1) * l)
+      .limit(l)
+      .populate({ path: 'user', select: 'name phone' })
+      .lean(),
+    AiLedger.countDocuments(match),
+  ]);
+
+  return {
+    rows: rows.map((r) => ({
+      id: r._id,
+      date: r.createdAt,
+      feature: r.feature,
+      source: r.source,
+      userName: r.user?.name || '-',
+      seconds: r.seconds || 0,
+      inputTokens: r.inputTokens || 0,
+      outputTokens: r.outputTokens || 0,
+      model: r.aiModel || '-',
+      charged: (r.amountMicro || 0) / MICRO,
+      cost: (r.apiCostMicro || 0) / MICRO,
+      profit: ((r.amountMicro || 0) - (r.apiCostMicro || 0)) / MICRO,
+    })),
+    total,
+    page: p,
+    totalPages: Math.max(1, Math.ceil(total / l)),
   };
 };

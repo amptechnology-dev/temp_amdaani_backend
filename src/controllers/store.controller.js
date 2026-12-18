@@ -9,6 +9,7 @@ import {
   addUserToStore,
 } from '../services/user.services.js';
 import { roles } from '../config/roles.js';
+import { getAiUsageReport, getAiUsageByStore } from '../services/aiCredit.service.js';
 
 export const updateStore = expressAsyncHandler(async (req, res) => {
   console.log('store-->', JSON.stringify(req.user.store));
@@ -63,4 +64,35 @@ export const getStoreFinancialYears = expressAsyncHandler(async (req, res) => {
   const data = await storeService.getStoreFinancialYears(req.user.store);
 
   return new ApiResponse(200, data, 'Financial years fetched successfully!').send(res);
+});
+
+// "YYYY-MM-DD" -> local start/end of day (avoids the UTC shift in IST)
+const parseDay = (raw, endOfDay) => {
+  const [y, m, d] = String(raw || '').split('-').map(Number);
+  if (!y || !m || !d) return null;
+  return endOfDay ? new Date(y, m - 1, d, 23, 59, 59, 999) : new Date(y, m - 1, d, 0, 0, 0, 0);
+};
+
+export const getAiUsage = expressAsyncHandler(async (req, res) => {
+  const { startDate, endDate, search, page, limit } = req.query;
+  const data = await getAiUsageReport({
+    startDate: parseDay(startDate, false),
+    endDate: parseDay(endDate, true),
+    search,
+    page,
+    limit,
+  });
+  return new ApiResponse(200, data, 'AI usage fetched successfully!').send(res);
+});
+
+export const getAiUsageDetails = expressAsyncHandler(async (req, res) => {
+  const { startDate, endDate, page, limit } = req.query;
+  const data = await getAiUsageByStore({
+    storeId: req.params.storeId,
+    startDate: parseDay(startDate, false),
+    endDate: parseDay(endDate, true),
+    page,
+    limit,
+  });
+  return new ApiResponse(200, data, 'AI usage details fetched successfully!').send(res);
 });

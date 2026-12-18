@@ -1,6 +1,6 @@
 import mongoose from 'mongoose';
 
-// sob amount micro-rupee te (₹1 = 1,000,000), jate float error na hoy
+// All amounts are stored in micro-rupees (₹1 = 1,000,000) to avoid float errors
 const walletSchema = new mongoose.Schema(
   {
     store: { type: mongoose.Schema.Types.ObjectId, ref: 'Store', required: true, unique: true },
@@ -18,12 +18,13 @@ const ledgerSchema = new mongoose.Schema(
     type: { type: String, enum: ['credit', 'debit'], required: true },
     source: { type: String, enum: ['plan', 'credit', 'free'], required: true },
     feature: String, // voice | image
-    amountMicro: { type: Number, default: 0 }, // wallet e joma / katа
-    apiCostMicro: { type: Number, default: 0 }, // Google er actual cost
+    amountMicro: { type: Number, default: 0 }, // amount added to / deducted from the wallet
+    apiCostMicro: { type: Number, default: 0 }, // actual Google cost
     inputTokens: Number,
     outputTokens: Number,
+    seconds: Number, // audio length
     aiModel: String,
-    ref: String, // same payment e dubar credit atkay
+    ref: String, // prevents crediting the same payment twice
   },
   { timestamps: true }
 );

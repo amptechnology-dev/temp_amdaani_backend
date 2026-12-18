@@ -14,7 +14,7 @@ const upload = multer({
 
 const imageUpload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 8 * 1024 * 1024 }, 
+  limits: { fileSize: 8 * 1024 * 1024 },
 });
 
 const router = Router();
@@ -47,6 +47,6 @@ router.get('/due-collection-report', requireFeature('reports'), invoiceControlle
 router.get('/due-received/customers', invoiceController.getDueReceivedCustomers);
 router.get('/due-received/customers/:customerId', invoiceController.getDueReceivedCustomerDetails);
 router.get('/cancelled-report', requireFeature('reports'), invoiceController.getCancelledSalesReport);
-router.post('/voice-navigate', checkActiveSubscription, invoiceController.voiceNavigate);  
+router.post('/voice-navigate', checkActiveSubscription, invoiceController.voiceNavigate);
 
 export default router;

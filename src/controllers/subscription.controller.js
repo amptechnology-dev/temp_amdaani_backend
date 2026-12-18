@@ -2,6 +2,7 @@ import expressAsyncHandler from 'express-async-handler';
 import * as subscriptionService from '../services/subscription.services.js';
 import { getUsage, resetUsage } from '../services/usage.service.js';
 import { ApiResponse } from '../utils/responseHandler.js';
+import { getAiPlanInfo } from '../services/aiCredit.service.js';
 // import pick from '../utils/pick.js';
 
 export const getActivePlans = expressAsyncHandler(async (req, res) => {
@@ -14,8 +15,12 @@ export const createOrRenewFreePlan = expressAsyncHandler(async (req, res) => {
   return new ApiResponse(200, subscription, 'Subscription created successfully!').send(res);
 });
 export const initiatePayment = expressAsyncHandler(async (req, res) => {
-  const payment = await subscriptionService.initiatePayment(req.body.planId, req.user.store);
+  const payment = await subscriptionService.initiatePayment(req.body.planId, req.user.store, req.body.amount);
   return new ApiResponse(200, payment, 'Payment initiated successfully!').send(res);
+});
+export const getAiPlan = expressAsyncHandler(async (req, res) => {
+  const data = await getAiPlanInfo(req.query.amount);
+  return new ApiResponse(200, data, 'AI plan fetched successfully!').send(res);
 });
 export const verifyPayment = expressAsyncHandler(async (req, res) => {
   const subscription = await subscriptionService.verifyAndCreateSubscription(req.body);
@@ -54,47 +59,16 @@ export const getUpcomingSubscriptions = expressAsyncHandler(async (req, res) => 
   const subscriptions = await subscriptionService.getUpcomingSubscriptions(req.user.store);
   return new ApiResponse(200, subscriptions, 'Subscriptions fetched successfully!').send(res);
 });
-export const getSubscriptionHistory =
-  expressAsyncHandler(
-    async (
-      req,
-      res
-    ) => {
+export const getSubscriptionHistory = expressAsyncHandler(async (req, res) => {
+  const data = await subscriptionService.getSubscriptionHistory(req.user.store);
 
-      const data =
-        await subscriptionService.getSubscriptionHistory(
-          req.user.store
-        );
+  return new ApiResponse(200, data, 'Subscription history fetched successfully!').send(res);
+});
 
-      return new ApiResponse(
-        200,
-        data,
-        'Subscription history fetched successfully!'
-      ).send(res);
-    }
-  );
+export const getUserSubscriptionDetails = expressAsyncHandler(async (req, res) => {
+  const { userId } = req.params;
 
-export const getUserSubscriptionDetails =
-  expressAsyncHandler(
-    async (
-      req,
-      res
-    ) => {
+  const data = await subscriptionService.getUserSubscriptionDetails(userId);
 
-      const {
-        userId,
-      } =
-        req.params;
-
-      const data =
-        await subscriptionService.getUserSubscriptionDetails(
-          userId
-        );
-
-      return new ApiResponse(
-        200,
-        data,
-        'User subscription details fetched successfully!'
-      ).send(res);
-    }
-  );
+  return new ApiResponse(200, data, 'User subscription details fetched successfully!').send(res);
+});

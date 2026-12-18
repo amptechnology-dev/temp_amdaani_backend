@@ -8,6 +8,7 @@ const router = Router();
 
 router.route('/verify-payment').post(subscriptionController.verifyPayment);
 router.use(authenticate);
+router.route('/ai-plan').get(subscriptionController.getAiPlan);
 router.route('/get-free').post(subscriptionController.createOrRenewFreePlan);
 router.route('/initiate-payment').post(subscriptionController.initiatePayment);
 router.route('/get-active-subscriptions').get(subscriptionController.getActiveSubscription);

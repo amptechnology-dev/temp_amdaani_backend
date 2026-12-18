@@ -11,7 +11,7 @@ import { ReferralSettings } from '../models/referralSettings.model.js';
 import { WalletTransaction } from '../models/wallettransaction.js';
 import { UserTracking } from '../models/userTracking.model.js';
 import { User } from '../models/user.model.js';
-import { grantAiCredit } from './aiCredit.service.js';
+import { grantAiCredit, resolveAiAmount } from './aiCredit.service.js';
 
 export const getActivePlans = async () => {
   return Plan.find({ isActive: true });
@@ -56,7 +56,7 @@ export const createSubscription = async (data) => {
 };
 
 export const createOrRenewFreePlan = async (storeId) => {
-  const freePlan = await Plan.findOne({ price: 0, isActive: true });
+  const freePlan = await Plan.findOne({ price: 0, isActive: true, planType: { $nin: ['topup', 'ai'] } });
   if (!freePlan) {
     throw new ApiError(404, 'Free plan not found');
   }
@@ -100,16 +100,26 @@ export const createOrRenewFreePlan = async (storeId) => {
  * @returns {Promise<{ txnid: string, paymentUrl: string, formData: Object }>} Payment details
  * @throws {Error} If plan or store not found
  */
-export const initiatePayment = async (planId, storeId) => {
+export const initiatePayment = async (planId, storeId, requestedAmount) => {
   const [plan, store] = await Promise.all([Plan.findById(planId), getStoreById(storeId)]);
   if (!plan || !store) throw new ApiError(404, 'Plan or store not found');
 
   const isTopup = plan.planType === 'topup';
+  const isAi = plan.planType === 'ai';
+
   if (isTopup) {
     const active = await getCurrentSubscription(storeId);
     if (!active || active.price === 0) {
-      throw new ApiError(400, 'Recharge korte active paid plan lagbe');
+      throw new ApiError(400, 'A top-up requires an active paid plan');
     }
+  }
+
+  let aiAmount = 0;
+  if (isAi) {
+    const active = await getCurrentSubscription(storeId);
+    if (!active) throw new ApiError(400, 'You need an active plan to buy AI credit');
+    if (!(plan.ai?.audioRate > 0 && plan.ai?.imageRate > 0)) throw new ApiError(400, 'AI rates are not configured');
+    aiAmount = resolveAiAmount(plan, requestedAmount);
   }
 
   let discount = 0;
@@ -117,8 +127,8 @@ export const initiatePayment = async (planId, storeId) => {
   let walletUsed = 0;
   let currentWallet = 0;
 
-  // referral discount ar wallet sudhu regular plan e
-  if (!isTopup) {
+  // Referral discount and referral wallet apply to regular plans only
+  if (!isTopup && !isAi) {
     referral = await Referral.findOne({ referredStore: storeId, rewardStatus: 'pending' });
 
     if (referral) {
@@ -150,7 +160,7 @@ export const initiatePayment = async (planId, storeId) => {
     currentWallet = walletBalance?.[0]?.balance || 0;
   }
 
-  const basePrice = Number(plan.price || 0);
+  const basePrice = isAi ? aiAmount : Number(plan.price || 0);
   const priceAfterDiscount = Math.max(0, basePrice - discount);
   if (currentWallet > 0) walletUsed = Math.min(currentWallet, priceAfterDiscount);
 
@@ -164,7 +174,7 @@ export const initiatePayment = async (planId, storeId) => {
   const formData = buildPayuFormData({
     txnid,
     amount: amountWithGst,
-    productinfo: plan.name,
+    productinfo: isAi ? `${plan.name} - ${aiAmount}` : plan.name,
     firstname: store.name,
     email: store.email || `noemail-${txnid}@amptechnology.in`,
     phone: store.contactNo,
@@ -172,7 +182,7 @@ export const initiatePayment = async (planId, storeId) => {
     furl: `${baseUrl}/api/subscription/verify-payment`,
     udf1: plan._id?.toString() || '',
     udf2: store._id?.toString() || '',
-    udf3: isTopup ? 'topup' : referral ? 'referral' : 'normal',
+    udf3: isAi ? 'ai' : isTopup ? 'topup' : referral ? 'referral' : 'normal',
     udf4: walletUsed.toString(),
   });
 
@@ -184,6 +194,8 @@ export const initiatePayment = async (planId, storeId) => {
     method: 'PayU',
     transactionId: txnid,
     status: 'pending',
+    kind: isAi ? 'ai' : isTopup ? 'topup' : 'plan',
+    aiCredit: aiAmount,
   });
 
   const paymentUrl = config.payu.testMode ? 'https://test.payu.in/_payment' : 'https://secure.payu.in/_payment';
@@ -201,13 +213,28 @@ export const verifyAndCreateSubscription = async (paymentResponse) => {
   if (!paymentDoc) throw new ApiError(400, 'Payment not found with transaction ID.');
 
   // same callback dubar ashle notun subscription hobe na
-  if (paymentDoc.status === 'success') return Subscription.findById(paymentDoc.subscription);
+  if (paymentDoc.status === 'success') return (await Subscription.findById(paymentDoc.subscription)) || paymentDoc;
 
   if (paymentResponse.status !== 'success') {
     paymentDoc.status = 'failed';
     paymentDoc.notes = paymentResponse.error_Message;
     await paymentDoc.save();
     return null;
+  }
+
+  if (paymentDoc.kind === 'ai') {
+    await grantAiCredit({
+      storeId: paymentDoc.store,
+      rupees: paymentDoc.aiCredit,
+      ref: `payu:${paymentResponse.txnid}`,
+    });
+
+    paymentDoc.status = 'success';
+    paymentDoc.paidAt = new Date();
+    paymentDoc.method = `PayU - ${paymentResponse.mode}`;
+    await paymentDoc.save();
+
+    return (await getCurrentSubscription(paymentDoc.store)) || paymentDoc;
   }
 
   const planId = paymentResponse.udf1;

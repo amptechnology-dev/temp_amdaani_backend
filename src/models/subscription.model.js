@@ -11,7 +11,7 @@ const SubscriptionSchema = new mongoose.Schema(
       invoices: { type: Number, default: 0 },
       unlimited: { type: Boolean, default: false },
     },
-     enabledFeatures: {
+    enabledFeatures: {
       manageStaff: Boolean,
       stockManagement: Boolean,
       orders: Boolean,
@@ -81,6 +81,8 @@ const PaymentSchema = new mongoose.Schema(
     walletUsed: { type: Number, default: 0 },
     paidAt: Date,
     notes: String,
+    kind: { type: String, enum: ['plan', 'topup', 'ai'], default: 'plan' },
+    aiCredit: { type: Number, default: 0 },
   },
   { timestamps: true }
 );

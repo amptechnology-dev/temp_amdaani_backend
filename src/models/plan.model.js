@@ -8,7 +8,7 @@ const PlanSchema = new mongoose.Schema({
   durationDays: { type: Number, required: true, default: 0 },
   planType: {
     type: String,
-    enum: ['regular', 'topup'],
+    enum: ['regular', 'topup', 'ai'],
     default: 'regular',
   },
   usageLimits: {
@@ -30,9 +30,18 @@ const PlanSchema = new mongoose.Schema({
     purchaseManagement: { type: Boolean, default: false },
   },
   ai: {
-    credit: { type: Number, default: 0, min: 0 }, // ₹, kinle wallet e jabe
-    freeRequestLimit: { type: Number, default: 0, min: 0 }, // sudhu free plan
-    freeDays: { type: Number, default: 0, min: 0 }, // sudhu free plan
+    // Regular plans: bonus credit + free trial
+    credit: { type: Number, default: 0, min: 0 },
+    freeRequestLimit: { type: Number, default: 0, min: 0 },
+    freeDays: { type: Number, default: 0, min: 0 },
+
+    // AI plans only (rate card)
+    audioUnit: { type: String, enum: ['request', 'second', 'minute'], default: 'minute' },
+    audioRate: { type: Number, default: 0, min: 0 },
+    imageRate: { type: Number, default: 0, min: 0 },
+    presetAmounts: { type: [Number], default: [] },
+    minAmount: { type: Number, default: 0, min: 0 },
+    maxAmount: { type: Number, default: 0, min: 0 },
   },
   isActive: { type: Boolean, default: true },
 });

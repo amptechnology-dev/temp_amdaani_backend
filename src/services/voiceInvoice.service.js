@@ -4,7 +4,8 @@ import { Invoice } from '../models/invoice.model.js';
 import { Store } from '../models/store.model.js';
 import { Customer } from '../models/customer.model.js';
 import { ApiError } from '../utils/responseHandler.js';
-import { runWithAiCredit } from './aiCredit.service.js';
+import { parseBuffer } from 'music-metadata';
+import { runWithAiCredit, MAX_AUDIO_SECONDS } from './aiCredit.service.js';
 
 const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 const round3 = (n) => Math.round(n * 1000) / 1000;
@@ -34,10 +35,35 @@ const UNITS = ['Piece', 'Box', 'Kilogram', 'Gram', 'Liter', 'Milliliter', 'Dozen
 const UNIT_WORDS = {
   Piece: ['piece', 'pieces', 'pcs', 'pc', 'pic', 'nos', 'unit', 'units', 'পিস', 'পিছ', 'पीस', 'नग'],
   Box: ['box', 'boxes', 'বক্স', 'বাক্স', 'बॉक्स', 'बक्सा', 'डिब्बा'],
-  Kilogram: ['kilogram', 'kilograms', 'kg', 'kgs', 'kilo', 'kilos', 'কেজি', 'কিলো', 'কিলোগ্রাম', 'किलो', 'किलोग्राम', 'केजी', 'किग्रा'],
+  Kilogram: [
+    'kilogram',
+    'kilograms',
+    'kg',
+    'kgs',
+    'kilo',
+    'kilos',
+    'কেজি',
+    'কিলো',
+    'কিলোগ্রাম',
+    'किलो',
+    'किलोग्राम',
+    'केजी',
+    'किग्रा',
+  ],
   Gram: ['gram', 'grams', 'gm', 'gms', 'g', 'গ্রাম', 'ग्राम'],
   Liter: ['liter', 'liters', 'litre', 'litres', 'ltr', 'ltrs', 'lt', 'l', 'লিটার', 'लीटर'],
-  Milliliter: ['milliliter', 'milliliters', 'millilitre', 'millilitres', 'ml', 'mls', 'মিলি', 'মিলিলিটার', 'मिली', 'मिलीलीटर'],
+  Milliliter: [
+    'milliliter',
+    'milliliters',
+    'millilitre',
+    'millilitres',
+    'ml',
+    'mls',
+    'মিলি',
+    'মিলিলিটার',
+    'मिली',
+    'मिलीलीटर',
+  ],
   Dozen: ['dozen', 'dozens', 'doz', 'dzn', 'dz', 'ডজন', 'दर्जन'],
 };
 
@@ -56,8 +82,18 @@ const FACTORS = {
 // ======================================================================
 const STOP = new Set(['quantity', 'qty', 'piece', 'pieces', 'pcs', 'pc', 'nos', 'please', 'and', 'the', 'of', 'x']);
 
-const clean = (s) => String(s || '').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim();
-const tokens = (s) => [...new Set(clean(s).split(' ').filter((w) => w && !STOP.has(w)))];
+const clean = (s) =>
+  String(s || '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ')
+    .trim();
+const tokens = (s) => [
+  ...new Set(
+    clean(s)
+      .split(' ')
+      .filter((w) => w && !STOP.has(w))
+  ),
+];
 
 // capitalize only fully lowercase words, so "iPhone" stays "iPhone"
 const toTitle = (s) =>
@@ -132,7 +168,10 @@ const PAYMENT_RULES = `- paymentMethod: cash, upi, card, bank_transfer or cheque
 
 const ITEM_JSON = '{"name":"","quantity":null,"unit":null,"price":null,"lineTotal":null}';
 
-const buildAudioPrompt = (products, customers) => `You will hear a shopkeeper's order. The speech can be Bengali, Hindi, English or a mix of them (often a rural dialect, spoken fast). Listen to every word carefully, including Bengali and Hindi numbers and units.
+const buildAudioPrompt = (
+  products,
+  customers
+) => `You will hear a shopkeeper's order. The speech can be Bengali, Hindi, English or a mix of them (often a rural dialect, spoken fast). Listen to every word carefully, including Bengali and Hindi numbers and units.
 Understand it and return ONLY JSON. All text values must be in English letters.
 {"transcript":"","customerName":"","customerMobile":"","items":[${ITEM_JSON}],"cancelledItems":[],"paymentMethod":"cash","paymentType":"full","paidAmount":null}
 
@@ -151,7 +190,10 @@ ${CUSTOMER_RULES}
 ${QTY_UNIT_PRICE_RULES}
 ${PAYMENT_RULES}`;
 
-const buildImagePrompt = (products, customers) => `You will see an image of a shop order or item list. It can be a handwritten note, a printed bill, a table, or a chat screenshot. The text can be Bengali (বাংলা), Hindi (देवनागरी), English or a mix of them. Read every line carefully, including Bengali and Devanagari handwriting and digits.
+const buildImagePrompt = (
+  products,
+  customers
+) => `You will see an image of a shop order or item list. It can be a handwritten note, a printed bill, a table, or a chat screenshot. The text can be Bengali (বাংলা), Hindi (देवनागरी), English or a mix of them. Read every line carefully, including Bengali and Devanagari handwriting and digits.
 Return ONLY JSON. All text values must be in English letters.
 {"extractedText":"","customerName":"","customerMobile":"","items":[${ITEM_JSON}],"cancelledItems":[],"paymentMethod":"cash","paymentType":"full","paidAmount":null}
 
@@ -242,7 +284,11 @@ const IMAGE_EXT = {
   heif: 'image/heif',
 };
 
-const extOf = (file) => String(file.originalname || '').split('.').pop().toLowerCase();
+const extOf = (file) =>
+  String(file.originalname || '')
+    .split('.')
+    .pop()
+    .toLowerCase();
 
 const audioMime = (file) => {
   if (AUDIO_EXT[extOf(file)]) return AUDIO_EXT[extOf(file)];
@@ -400,7 +446,9 @@ const resolveCustomer = async (store, userId, customers, rawName, rawMobile, war
 
       const made = await createVoiceCustomer(store, userId, name, mobile);
       warnings.push(
-        made.created ? `New customer "${name}" (${mobile}) created` : `Customer "${made.customer.name}" already exists, used`
+        made.created
+          ? `New customer "${name}" (${mobile}) created`
+          : `Customer "${made.customer.name}" already exists, used`
       );
       return { customer: made.customer, created: made.created, name: made.customer.name || name };
     }
@@ -434,7 +482,9 @@ const resolveCustomer = async (store, userId, customers, rawName, rawMobile, war
   } catch (err) {
     console.error('[voice] customer step failed:', err.name, err.code || '', err.message);
     if (err?.code === 11000 && !mobile) {
-      console.error('[voice] old customers index (store_1_mobile_1) is still in the database, replace it with the partial index');
+      console.error(
+        '[voice] old customers index (store_1_mobile_1) is still in the database, replace it with the partial index'
+      );
     }
 
     const hint = process.env.NODE_ENV === 'production' ? '' : ` (${err.message})`;
@@ -657,7 +707,9 @@ const draftFromAI = async (store, userId, products, customers, ai) => {
       // price far away from the saved price: probably misheard, ask the user to check
       const saved = Number(p.sellingPrice || 0);
       if (price && saved > 0 && (price / saved > 5 || price / saved < 0.2)) {
-        warnings.push(`"${p.name}": price ${price} per ${unit} is very different from the saved price ${saved}, please check`);
+        warnings.push(
+          `"${p.name}": price ${price} per ${unit} is very different from the saved price ${saved}, please check`
+        );
       }
 
       addLine(resolved, `${p._id}|${unit}`, { p, name: p.name, qty, price, unit, isNew: false });
@@ -668,7 +720,11 @@ const draftFromAI = async (store, userId, products, customers, ai) => {
     unit = unit || DEFAULT_UNIT;
     const notes = [
       price ? '' : 'price not said, 0 saved, please set the price',
-      rawUnit ? (unsupportedUnit ? `unit "${rawUnit}" not supported, ${DEFAULT_UNIT} used` : '') : `unit not said, ${DEFAULT_UNIT} used`,
+      rawUnit
+        ? unsupportedUnit
+          ? `unit "${rawUnit}" not supported, ${DEFAULT_UNIT} used`
+          : ''
+        : `unit not said, ${DEFAULT_UNIT} used`,
     ].filter(Boolean);
     const noteText = notes.length ? ` (${notes.join(', ')})` : '';
 
@@ -708,7 +764,9 @@ const draftFromAI = async (store, userId, products, customers, ai) => {
     customerId: customer ? String(customer._id) : null,
     customerName: customer?.name || found?.name || '',
     customerMobile: customer?.mobile || normalizeMobile(ai.customerMobile),
-    customerAddress: customer ? [customer.address, customer.city, customer.state, customer.postalCode].filter(Boolean).join(', ') : '',
+    customerAddress: customer
+      ? [customer.address, customer.city, customer.state, customer.postalCode].filter(Boolean).join(', ')
+      : '',
     customerGstNumber: customer?.gstNumber || '',
     paymentMethod: PAYMENT_METHODS.includes(ai.paymentMethod) ? ai.paymentMethod : 'cash',
     paymentType: PAYMENT_TYPES.includes(ai.paymentType) ? ai.paymentType : 'full',
@@ -730,7 +788,9 @@ const draftFromAI = async (store, userId, products, customers, ai) => {
 
   return {
     meta,
-    customer: customer ? { id: String(customer._id), name: customer.name, mobile: customer.mobile, isNew: found.created } : null,
+    customer: customer
+      ? { id: String(customer._id), name: customer.name, mobile: customer.mobile, isNew: found.created }
+      : null,
     newProducts,
     warnings: [...warnings, ...invoiceWarnings],
     invoice,
@@ -740,6 +800,12 @@ const draftFromAI = async (store, userId, products, customers, ai) => {
 export const buildVoiceDraft = async (storeId, userId, file, subscription) => {
   const t0 = Date.now();
   const mimeType = audioMime(file);
+
+  const seconds = await audioSeconds(file);
+  if (seconds > MAX_AUDIO_SECONDS) {
+    throw new ApiError(400, `Audio onek boro. Ekbar e maximum ${MAX_AUDIO_SECONDS} second.`);
+  }
+
   const { store, products, customers } = await loadContext(storeId);
 
   const parts = [
@@ -752,14 +818,29 @@ export const buildVoiceDraft = async (storeId, userId, file, subscription) => {
     userId,
     subscription,
     feature: 'voice',
+    seconds,
     call: (onUsage) => callAI(buildAudioPrompt(products, customers), parts, 30000, AUDIO_MODEL, onUsage),
   });
-  console.log(`[voice] AI: ${Date.now() - t0}ms | ${mimeType} ${file.size} bytes =>`, JSON.stringify(ai));
+  console.log(
+    `[voice] AI: ${Date.now() - t0}ms | ${mimeType} ${file.size} bytes ${seconds.toFixed(1)}s =>`,
+    JSON.stringify(ai)
+  );
 
   const draft = await draftFromAI(store, userId, products, customers, ai);
   console.log(`[voice] total: ${Date.now() - t0}ms`);
 
   return { transcript: String(ai.transcript || ''), ...draft, aiBilling: billing };
+};
+
+const audioSeconds = async (file) => {
+  try {
+    const meta = await parseBuffer(file.buffer, { mimeType: file.mimetype, size: file.size });
+    const d = meta?.format?.duration;
+    if (d > 0) return d;
+  } catch {
+    /* niche fallback */
+  }
+  return Math.max(1, file.size / 12000);
 };
 
 export const buildImageDraft = async (storeId, userId, file, subscription) => {

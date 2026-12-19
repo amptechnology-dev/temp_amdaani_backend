@@ -1,6 +1,58 @@
 import mongoose from 'mongoose';
 import mongooseAggregatePaginate from 'mongoose-aggregate-paginate-v2';
 
+const ewayBillSchema = new mongoose.Schema(
+  {
+    status: { type: String, enum: ['generating', 'active', 'cancelled'], required: true },
+    source: { type: String, enum: ['api', 'manual', 'mock'], default: 'api' },
+    lockedAt: Date,
+    ewayBillNo: String,
+    generatedAt: Date,
+    validUpto: Date,
+    generatedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+
+    // Part A snapshot
+    toGstin: String,
+    toName: String,
+    toAddr1: String,
+    toPlace: String,
+    toPincode: String,
+    toStateCode: Number,
+    actToStateCode: Number,
+    fromPlace: String,
+    fromPincode: String,
+    fromStateCode: Number,
+    totalValue: Number,
+    totInvValue: Number,
+
+    // Part B
+    transMode: Number,
+    transDistance: Number,
+    vehicleNo: String,
+    vehicleType: { type: String, enum: ['R', 'O'], default: 'R' },
+    transporterId: String,
+    transporterName: String,
+    transDocNo: String,
+    transDocDate: Date,
+    vehicleHistory: [
+      {
+        vehicleNo: String,
+        reasonCode: Number,
+        remarks: String,
+        fromPlace: String,
+        updatedAt: Date,
+        updatedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+      },
+    ],
+
+    cancelReasonCode: Number,
+    cancelRemarks: String,
+    cancelledAt: Date,
+    cancelledBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+  },
+  { _id: false }
+);
+
 const invoiceItemSchema = new mongoose.Schema({
   product: { type: mongoose.Schema.Types.ObjectId, ref: 'Product' },
   name: { type: String, required: true },
@@ -85,6 +137,7 @@ const invoiceSchema = new mongoose.Schema(
     logoUrl: String,
     signatureUrl: String,
     isActive: { type: Boolean, default: true },
+    ewayBill: { type: ewayBillSchema, default: undefined },
   },
   { timestamps: true }
 );
@@ -92,6 +145,7 @@ const invoiceSchema = new mongoose.Schema(
 invoiceSchema.index({ store: 1, invoiceNumber: 1 }, { unique: true });
 invoiceSchema.index({ store: 1, createdAt: -1 });
 invoiceSchema.index({ store: 1, invoiceDate: -1 });
+invoiceSchema.index({ store: 1, 'ewayBill.ewayBillNo': 1 }, { sparse: true });
 invoiceSchema.plugin(mongooseAggregatePaginate);
 
 export const Invoice = mongoose.model('Invoice', invoiceSchema);

@@ -188,6 +188,16 @@ export const updateInvoice = async (invoiceId, data, user = null) => {
     const invoice = await Invoice.findById(invoiceId).session(session);
     if (!invoice) throw new ApiError(404, 'Invoice not found');
 
+    if (invoice.ewayBill?.status === 'active') {
+      throw new ApiError(400, 'This invoice has an active E-way bill and cannot be edited.', [
+        {
+          source: 'params',
+          field: 'id',
+          message: 'Cancel the E-way bill first to edit this invoice.',
+        },
+      ]);
+    }
+
     // --- Guard: due payment receive hoye gele edit kora jabe na ---
     const { initials, activeInitial, activeDues, dueCollectedAmount } = await splitInvoicePayments(
       invoice._id,
@@ -420,6 +430,7 @@ export const getInvoiceById = async (id) => {
         paymentMethod: 1,
         paymentNote: 1,
         transactions: 1,
+        ewayBill: 1,
         name: 1,
         tagline: 1,
         ownershipType: 1,
@@ -2032,6 +2043,14 @@ export const addPaymentToInvoice = async (invoiceId, paymentData) => {
 };
 
 export const changeInvoiceStatus = async (invoiceId, status) => {
+  if (status === 'cancelled') {
+    const existing = await Invoice.findById(invoiceId).select('ewayBill.status').lean();
+    if (existing?.ewayBill?.status === 'active') {
+      throw new ApiError(400, 'Cancel the E-way bill before cancelling this invoice.', [
+        { source: 'params', field: 'id', message: 'Invoice has an active E-way bill' },
+      ]);
+    }
+  }
   return Invoice.findByIdAndUpdate(invoiceId, { status }, { new: true });
 };
 

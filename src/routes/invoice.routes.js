@@ -6,6 +6,8 @@ import { authenticate } from '../middlewares/auth.middleware.js';
 import { requireFeature } from '../middlewares/feature.middleware.js';
 import { checkActiveSubscription } from '../middlewares/subscription.middleware.js';
 import multer from 'multer';
+import * as ewayBillController from '../controllers/ewayBill.controller.js';
+import * as ewayBillSchema from '../validations/ewayBill.validation.js';
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -48,5 +50,16 @@ router.get('/due-received/customers', invoiceController.getDueReceivedCustomers)
 router.get('/due-received/customers/:customerId', invoiceController.getDueReceivedCustomerDetails);
 router.get('/cancelled-report', requireFeature('reports'), invoiceController.getCancelledSalesReport);
 router.post('/voice-navigate', checkActiveSubscription, upload.single('audio'), invoiceController.voiceNavigate);
+router.get('/id/:id/eway-bill/prefill', validate(ewayBillSchema.getEwayPrefill), ewayBillController.getEwayPrefill);
+router.post(
+  '/id/:id/eway-bill',
+  checkActiveSubscription,
+  validate(ewayBillSchema.generateEwayBill),
+  ewayBillController.generateEwayBill
+);
+router.post('/id/:id/eway-bill/manual', validate(ewayBillSchema.manualEwayBill), ewayBillController.saveManualEwayBill);
+router.put('/id/:id/eway-bill/vehicle', validate(ewayBillSchema.updateEwayVehicle), ewayBillController.updateEwayVehicle);
+router.put('/id/:id/eway-bill/cancel', validate(ewayBillSchema.cancelEwayBill), ewayBillController.cancelEwayBill);
+router.put('/eway-bill/credentials', validate(ewayBillSchema.saveEwayCredentials), ewayBillController.saveEwayCredentials);
 
 export default router;

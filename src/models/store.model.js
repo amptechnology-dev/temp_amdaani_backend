@@ -13,6 +13,10 @@ const storeSchema = new mongoose.Schema(
     contactNo: { type: String, trim: true },
     alternativeContactNo: { type: String, trim: true, default: '' },
     email: { type: String, trim: true, lowercase: true },
+    ewayBillCredentials: {
+      username: { type: String, select: false },
+      password: { type: String, select: false }, // AES encrypted
+    },
     registeredFinancialYear: {
       type: String,
       required: true,

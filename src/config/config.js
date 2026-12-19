@@ -11,8 +11,10 @@ const isValidUrl = (value) => {
   }
 };
 
-const urlString = (label) =>
-  yup.string().test('is-url', `${label} must be a valid URL`, isValidUrl);
+const urlString = (label) => yup.string().trim().test('is-url', `${label} must be a valid URL`, isValidUrl);
+
+// trailing slash remove: https://amdaani.com/ -> https://amdaani.com
+const stripTrailingSlash = (url) => (url ? url.replace(/\/+$/, '') : url);
 
 // Define environment variable validation schema using yup
 const envVarsSchema = yup.object({
@@ -24,6 +26,7 @@ const envVarsSchema = yup.object({
     is: 'production',
     then: (schema) => schema.required('APP_BASE_URL is required in production'),
   }),
+  FRONTEND_URL: urlString('FRONTEND_URL').required('FRONTEND_URL is required'),
 
   ALLOWED_ORIGINS: yup.string().required(),
   MONGODB_URL: yup.string().required('MongoDB URL is required'),
@@ -40,7 +43,6 @@ const envVarsSchema = yup.object({
   R2_ACCESS_KEY_ID: yup.string().required(),
   R2_SECRET_ACCESS_KEY: yup.string().required(),
   PAYU_TEST_MODE: yup.string().default('true'),
-  FRONTEND_URL: urlString('FRONTEND_URL').required('FRONTEND_URL is required'),
   PAYU_KEY: yup.string().required(),
   PAYU_SALT: yup.string().required(),
 
@@ -70,7 +72,8 @@ const config = {
   port: envVars.PORT,
   // Production-e APP_BASE_URL always thakbe (schema guarantee kore),
   // tai localhost fallback sudhu dev/test-e kaj korbe
-  appBaseUrl: envVars.APP_BASE_URL || 'http://localhost:8080',
+  appBaseUrl: stripTrailingSlash(envVars.APP_BASE_URL) || 'http://localhost:8080',
+  frontendUrl: stripTrailingSlash(envVars.FRONTEND_URL), // <-- eta missing chilo
   mongoose: {
     url: `${envVars.MONGODB_URL}${envVars.NODE_ENV === 'test' ? '-test' : ''}`,
   },
@@ -97,7 +100,7 @@ const config = {
   payu: {
     key: envVars.PAYU_KEY,
     salt: envVars.PAYU_SALT,
-    testMode: envVars.PAYU_TEST_MODE === 'true',
+    testMode: String(envVars.PAYU_TEST_MODE).toLowerCase() === 'true',
   },
   email: {
     host: envVars.EMAIL_HOST,

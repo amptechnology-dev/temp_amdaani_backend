@@ -135,3 +135,33 @@ export function payuDebug(p = {}) {
   const missing = need.filter((f) => !p[f]);
   return `missing: [${missing.join(', ')}], keyMatch: ${p.key === PAYU_KEY}, amount: ${p.amount}`;
 }
+
+// Server-to-server verification (PayU verify_payment API)
+export async function fetchPayuVerify(txnid) {
+  const command = 'verify_payment';
+  const hash = sha512(`${PAYU_KEY}|${command}|${txnid}|${PAYU_SALT}`);
+  const url = config.payu.testMode
+    ? 'https://test.payu.in/merchant/postservice.php?form=2'
+    : 'https://info.payu.in/merchant/postservice.php?form=2';
+
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ key: PAYU_KEY, command, var1: txnid, hash }),
+    signal: AbortSignal.timeout(10000),
+  });
+
+  const json = await res.json();
+  const tx = json?.transaction_details?.[txnid];
+  if (!tx) return { ok: false, raw: { status: json?.status, msg: json?.msg } };
+
+  return {
+    ok: true,
+    status: tx.status, // 'success' | 'failure' ...
+    unmappedstatus: tx.unmappedstatus, // 'captured' etc
+    amount: tx.amt ?? tx.transaction_amount,
+    mode: tx.mode,
+    error_Message: tx.error_Message,
+    raw: tx,
+  };
+}

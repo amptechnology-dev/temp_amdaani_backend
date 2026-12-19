@@ -2,7 +2,7 @@ import mongoose from 'mongoose';
 import { Plan } from '../models/plan.model.js';
 import { Subscription, Payment } from '../models/subscription.model.js';
 import { ApiError } from '../utils/responseHandler.js';
-import { buildPayuFormData, validatePayuResponse } from '../utils/payu.js';
+import { buildPayuFormData, validatePayuResponse, fetchPayuVerify } from '../utils/payu.js';
 import { getStoreById } from './store.services.js';
 import config from '../config/config.js';
 import { resetUsage } from '../services/usage.service.js';
@@ -13,6 +13,7 @@ import { UserTracking } from '../models/userTracking.model.js';
 import { User } from '../models/user.model.js';
 import { grantAiCredit, resolveAiAmount } from './aiCredit.service.js';
 import crypto from 'crypto';
+import logger from '../config/logger.js';
 
 
 export const getActivePlans = async () => {
@@ -216,12 +217,39 @@ const toResult = (payment) => ({
   payment,
 });
 
-export const verifyAndCreateSubscription = async (paymentResponse) => {
-  const { txnid } = paymentResponse;
+export const verifyAndCreateSubscription = async (body) => {
+  const { txnid } = body;
+  if (!txnid) throw new ApiError(400, 'txnid missing');
 
-  // 1. PayU-r hash verify. Invalid hole DB touch korbo na
-  if (!validatePayuResponse(paymentResponse)) {
-    throw new ApiError(400, 'Invalid PayU signature');
+  // 1. Authenticity check: callback hash valid hole ok, na hole PayU server theke confirm
+  let paymentResponse = body;
+  if (!validatePayuResponse(body)) {
+    let verified;
+    try {
+      verified = await fetchPayuVerify(txnid);
+    } catch (e) {
+      logger.error({ txnid, msg: e.message }, 'verify: PayU verify_payment call failed');
+      throw new ApiError(400, 'Invalid PayU signature');
+    }
+
+    if (!verified?.ok) {
+      logger.warn({ txnid, verified: verified?.raw }, 'verify: PayU has no such transaction');
+      throw new ApiError(400, 'Invalid PayU signature');
+    }
+
+    logger.info(
+      { txnid, status: verified.status, unmapped: verified.unmappedstatus, amount: verified.amount },
+      'verify: callback hash mismatch, using PayU verify_payment'
+    );
+
+    // body-r status/amount/mode trust korbo na, PayU-r answer use korbo
+    paymentResponse = {
+      ...body,
+      status: verified.status,
+      amount: verified.amount,
+      mode: verified.mode || body.mode,
+      error_Message: verified.error_Message || body.error_Message,
+    };
   }
 
   const paymentDoc = await Payment.findOne({ transactionId: txnid });
@@ -241,6 +269,7 @@ export const verifyAndCreateSubscription = async (paymentResponse) => {
       claimed.status = 'failed';
       claimed.notes = paymentResponse.error_Message || paymentResponse.error || 'Payment failed';
       await claimed.save();
+      logger.warn({ txnid, notes: claimed.notes }, 'verify: gateway reported failure');
       return toResult(claimed);
     }
 
@@ -249,6 +278,7 @@ export const verifyAndCreateSubscription = async (paymentResponse) => {
       claimed.status = 'failed';
       claimed.notes = `Amount mismatch: got ${paymentResponse.amount}, expected ${claimed.amount}`;
       await claimed.save();
+      logger.warn({ txnid, notes: claimed.notes }, 'verify: amount mismatch');
       return toResult(claimed);
     }
 
@@ -339,10 +369,11 @@ export const verifyAndCreateSubscription = async (paymentResponse) => {
       { $set: { planPurchased: true, planPurchasedAt: new Date(), currentStage: 'plan_purchased' } }
     );
 
+    logger.info({ txnid, storeId: String(storeId) }, 'verify: payment success');
     return toResult(claimed);
   } catch (err) {
-    // Payment PayU te hoye gele paisa katche, tai 'failed' na kore 'pending' e rakhlam
-    // jate webhook / retry abar process korte pare
+    logger.error({ txnid, msg: err.message }, 'verify: processing_error');
+    // PayU te taka kete gele 'failed' na kore 'pending' e rakhlam, retry-r jonno
     await Payment.updateOne(
       { transactionId: txnid, status: 'processing' },
       { $set: { status: 'pending', notes: `processing_error: ${err.message}` } }

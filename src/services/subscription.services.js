@@ -2,7 +2,7 @@ import mongoose from 'mongoose';
 import { Plan } from '../models/plan.model.js';
 import { Subscription, Payment } from '../models/subscription.model.js';
 import { ApiError } from '../utils/responseHandler.js';
-import { buildPayuFormData } from '../utils/payu.js';
+import { buildPayuFormData, validatePayuResponse } from '../utils/payu.js';
 import { getStoreById } from './store.services.js';
 import config from '../config/config.js';
 import { resetUsage } from '../services/usage.service.js';
@@ -12,6 +12,8 @@ import { WalletTransaction } from '../models/wallettransaction.js';
 import { UserTracking } from '../models/userTracking.model.js';
 import { User } from '../models/user.model.js';
 import { grantAiCredit, resolveAiAmount } from './aiCredit.service.js';
+import crypto from 'crypto';
+
 
 export const getActivePlans = async () => {
   return Plan.find({ isActive: true });
@@ -100,7 +102,7 @@ export const createOrRenewFreePlan = async (storeId) => {
  * @returns {Promise<{ txnid: string, paymentUrl: string, formData: Object }>} Payment details
  * @throws {Error} If plan or store not found
  */
-export const initiatePayment = async (planId, storeId, requestedAmount) => {
+export const initiatePayment = async (planId, storeId, requestedAmount, platform = 'web') => {
   const [plan, store] = await Promise.all([Plan.findById(planId), getStoreById(storeId)]);
   if (!plan || !store) throw new ApiError(404, 'Plan or store not found');
 
@@ -127,7 +129,6 @@ export const initiatePayment = async (planId, storeId, requestedAmount) => {
   let walletUsed = 0;
   let currentWallet = 0;
 
-  // Referral discount and referral wallet apply to regular plans only
   if (!isTopup && !isAi) {
     referral = await Referral.findOne({ referredStore: storeId, rewardStatus: 'pending' });
 
@@ -168,8 +169,9 @@ export const initiatePayment = async (planId, storeId, requestedAmount) => {
   const gstAmount = payableAmount * 0.18;
   const amountWithGst = parseFloat((payableAmount + gstAmount).toFixed(2));
 
-  const txnid = 'txn_' + Date.now();
+  const txnid = `txn_${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`;
   const baseUrl = config.appBaseUrl;
+  const kind = isAi ? 'ai' : isTopup ? 'topup' : 'plan';
 
   const formData = buildPayuFormData({
     txnid,
@@ -182,19 +184,20 @@ export const initiatePayment = async (planId, storeId, requestedAmount) => {
     furl: `${baseUrl}/api/subscription/verify-payment`,
     udf1: plan._id?.toString() || '',
     udf2: store._id?.toString() || '',
-    udf3: isAi ? 'ai' : isTopup ? 'topup' : referral ? 'referral' : 'normal',
-    udf4: walletUsed.toString(),
+    udf3: kind,
   });
 
   await Payment.create({
     store: storeId,
+    plan: plan._id, // NEW: body theke na niye DB theke nibo
+    platform: platform === 'app' ? 'app' : 'web', // NEW: redirect kothay jabe
     amount: amountWithGst,
     walletUsed,
     currency: 'INR',
     method: 'PayU',
     transactionId: txnid,
     status: 'pending',
-    kind: isAi ? 'ai' : isTopup ? 'topup' : 'plan',
+    kind,
     aiCredit: aiAmount,
   });
 
@@ -208,112 +211,144 @@ export const initiatePayment = async (planId, storeId, requestedAmount) => {
   };
 };
 
+const toResult = (payment) => ({
+  status: payment.status === 'success' ? 'success' : payment.status === 'processing' ? 'pending' : 'failure',
+  payment,
+});
+
 export const verifyAndCreateSubscription = async (paymentResponse) => {
-  const paymentDoc = await Payment.findOne({ transactionId: paymentResponse.txnid });
+  const { txnid } = paymentResponse;
+
+  // 1. PayU-r hash verify. Invalid hole DB touch korbo na
+  if (!validatePayuResponse(paymentResponse)) {
+    throw new ApiError(400, 'Invalid PayU signature');
+  }
+
+  const paymentDoc = await Payment.findOne({ transactionId: txnid });
   if (!paymentDoc) throw new ApiError(400, 'Payment not found with transaction ID.');
 
-  // same callback dubar ashle notun subscription hobe na
-  if (paymentDoc.status === 'success') return (await Subscription.findById(paymentDoc.subscription)) || paymentDoc;
-
-  if (paymentResponse.status !== 'success') {
-    paymentDoc.status = 'failed';
-    paymentDoc.notes = paymentResponse.error_Message;
-    await paymentDoc.save();
-    return null;
-  }
-
-  if (paymentDoc.kind === 'ai') {
-    await grantAiCredit({
-      storeId: paymentDoc.store,
-      rupees: paymentDoc.aiCredit,
-      ref: `payu:${paymentResponse.txnid}`,
-    });
-
-    paymentDoc.status = 'success';
-    paymentDoc.paidAt = new Date();
-    paymentDoc.method = `PayU - ${paymentResponse.mode}`;
-    await paymentDoc.save();
-
-    return (await getCurrentSubscription(paymentDoc.store)) || paymentDoc;
-  }
-
-  const planId = paymentResponse.udf1;
-  const storeId = new mongoose.Types.ObjectId(paymentResponse.udf2);
-  let subscription;
-
-  if (paymentResponse.udf3 === 'topup') {
-    const active = await getCurrentSubscription(storeId);
-    if (!active || active.price === 0) throw new ApiError(400, 'Cannot topup without active paid subscription');
-    subscription = await applyTopUp(active._id, planId);
-  } else {
-    subscription = await createSubscription({ planId, storeId });
-    await resetUsage(subscription._id);
-
-    const walletUsed = Number(paymentDoc.walletUsed || 0);
-    if (walletUsed > 0) {
-      await WalletTransaction.create({ store: storeId, amount: walletUsed, type: 'debit', source: 'plan' });
-
-      let remaining = walletUsed;
-      const credits = await WalletTransaction.find({ store: storeId, type: 'credit', isExpiry: false }).sort({
-        createdAt: 1,
-      });
-
-      for (const credit of credits) {
-        if (remaining <= 0) break;
-        if (credit.amount <= remaining) {
-          remaining -= credit.amount;
-          credit.amount = 0;
-          credit.isExpiry = true;
-        } else {
-          credit.amount -= remaining;
-          remaining = 0;
-        }
-        await credit.save();
-      }
-    }
-
-    const referral = await Referral.findOne({ referredStore: storeId, rewardStatus: 'pending' });
-    const settings = referral && (await ReferralSettings.findOne({ isActive: true }));
-
-    if (referral && settings) {
-      const expiryDate = new Date(referral.createdAt.getTime() + settings.validityDays * 24 * 60 * 60 * 1000);
-
-      if (new Date() <= expiryDate) {
-        await WalletTransaction.create({
-          store: referral.referrerStore,
-          amount: settings.senderAmount,
-          type: 'credit',
-          source: 'referral',
-          referralId: referral._id,
-        });
-        referral.senderReward = settings.senderAmount;
-        referral.receiverReward = settings.receiverAmount;
-        referral.planId = planId;
-        referral.rewardStatus = 'completed';
-        referral.rewardAppliedAt = new Date();
-      } else {
-        referral.rewardStatus = 'expired';
-      }
-      await referral.save();
-    }
-  }
-
-  // AI credit wallet e joma
-  const plan = await Plan.findById(planId);
-  await grantAiCredit({ storeId, rupees: plan?.ai?.credit, ref: `payu:${paymentResponse.txnid}` });
-
-  paymentDoc.subscription = subscription._id;
-  paymentDoc.status = 'success';
-  paymentDoc.paidAt = new Date();
-  paymentDoc.method = `PayU - ${paymentResponse.mode}`;
-  await paymentDoc.save();
-
-  await UserTracking.findOneAndUpdate(
-    { storeId: subscription.store },
-    { $set: { planPurchased: true, planPurchasedAt: new Date(), currentStage: 'plan_purchased' } }
+  // 2. Atomic claim: duibar callback ashle shudhu ekta process korbe
+  const claimed = await Payment.findOneAndUpdate(
+    { transactionId: txnid, status: 'pending' },
+    { $set: { status: 'processing' } },
+    { new: true }
   );
+  if (!claimed) return toResult(await Payment.findOne({ transactionId: txnid }));
 
-  return subscription;
+  try {
+    // 3. Gateway failure
+    if (paymentResponse.status !== 'success') {
+      claimed.status = 'failed';
+      claimed.notes = paymentResponse.error_Message || paymentResponse.error || 'Payment failed';
+      await claimed.save();
+      return toResult(claimed);
+    }
+
+    // 4. Amount mismatch
+    if (Math.abs(Number(paymentResponse.amount) - Number(claimed.amount)) > 0.01) {
+      claimed.status = 'failed';
+      claimed.notes = `Amount mismatch: got ${paymentResponse.amount}, expected ${claimed.amount}`;
+      await claimed.save();
+      return toResult(claimed);
+    }
+
+    const storeId = claimed.store;
+    const planId = claimed.plan; // body (udf1) theke na, DB theke
+
+    // 5. AI credit purchase
+    if (claimed.kind === 'ai') {
+      await grantAiCredit({ storeId, rupees: claimed.aiCredit, ref: `payu:${txnid}` });
+      claimed.status = 'success';
+      claimed.paidAt = new Date();
+      claimed.method = `PayU - ${paymentResponse.mode}`;
+      await claimed.save();
+      return toResult(claimed);
+    }
+
+    let subscription;
+
+    if (claimed.kind === 'topup') {
+      const active = await getCurrentSubscription(storeId);
+      if (!active || active.price === 0) throw new ApiError(400, 'Cannot topup without active paid subscription');
+      subscription = await applyTopUp(active._id, planId);
+    } else {
+      subscription = await createSubscription({ planId, storeId });
+      await resetUsage(subscription._id);
+
+      const walletUsed = Number(claimed.walletUsed || 0);
+      if (walletUsed > 0) {
+        await WalletTransaction.create({ store: storeId, amount: walletUsed, type: 'debit', source: 'plan' });
+
+        let remaining = walletUsed;
+        const credits = await WalletTransaction.find({ store: storeId, type: 'credit', isExpiry: false }).sort({
+          createdAt: 1,
+        });
+
+        for (const credit of credits) {
+          if (remaining <= 0) break;
+          if (credit.amount <= remaining) {
+            remaining -= credit.amount;
+            credit.amount = 0;
+            credit.isExpiry = true;
+          } else {
+            credit.amount -= remaining;
+            remaining = 0;
+          }
+          await credit.save();
+        }
+      }
+
+      const referral = await Referral.findOne({ referredStore: storeId, rewardStatus: 'pending' });
+      const settings = referral && (await ReferralSettings.findOne({ isActive: true }));
+
+      if (referral && settings) {
+        const expiryDate = new Date(referral.createdAt.getTime() + settings.validityDays * 24 * 60 * 60 * 1000);
+
+        if (new Date() <= expiryDate) {
+          await WalletTransaction.create({
+            store: referral.referrerStore,
+            amount: settings.senderAmount,
+            type: 'credit',
+            source: 'referral',
+            referralId: referral._id,
+          });
+          referral.senderReward = settings.senderAmount;
+          referral.receiverReward = settings.receiverAmount;
+          referral.planId = planId;
+          referral.rewardStatus = 'completed';
+          referral.rewardAppliedAt = new Date();
+        } else {
+          referral.rewardStatus = 'expired';
+        }
+        await referral.save();
+      }
+    }
+
+    // 6. Plan-er sathe AI credit
+    const plan = await Plan.findById(planId);
+    await grantAiCredit({ storeId, rupees: plan?.ai?.credit, ref: `payu:${txnid}` });
+
+    claimed.subscription = subscription._id;
+    claimed.status = 'success';
+    claimed.paidAt = new Date();
+    claimed.method = `PayU - ${paymentResponse.mode}`;
+    await claimed.save();
+
+    await UserTracking.findOneAndUpdate(
+      { storeId: subscription.store },
+      { $set: { planPurchased: true, planPurchasedAt: new Date(), currentStage: 'plan_purchased' } }
+    );
+
+    return toResult(claimed);
+  } catch (err) {
+    // Payment PayU te hoye gele paisa katche, tai 'failed' na kore 'pending' e rakhlam
+    // jate webhook / retry abar process korte pare
+    await Payment.updateOne(
+      { transactionId: txnid, status: 'processing' },
+      { $set: { status: 'pending', notes: `processing_error: ${err.message}` } }
+    );
+    throw err;
+  }
 };
 
 export const getCurrentSubscription = async (storeId) => {

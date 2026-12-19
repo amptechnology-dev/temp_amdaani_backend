@@ -46,26 +46,32 @@ const SubscriptionSchema = new mongoose.Schema(
     toJSON: { virtuals: true },
   }
 );
+
 SubscriptionSchema.index({ status: 1, endDate: 1 });
 
 // Ensure endDate is set to end of day
 SubscriptionSchema.pre('save', function (next) {
   if (this.isModified('endDate') && this.endDate) {
-    // Set time to end of day (23:59:59.999)
     this.endDate = new Date(this.endDate);
     this.endDate.setHours(23, 59, 59, 999);
   }
   next();
 });
 
-// Virtual for total usage limits (base + all active top-ups)
+// Virtual for total usage limits (base + all top-ups)
+// FIX: plain object return kora hocche, jate baseUsageLimits mutate na hoy
 SubscriptionSchema.virtual('usageLimits').get(function () {
-  const total = this.baseUsageLimits;
-  this.topUps.forEach((topUp) => {
-    // if (topUp.expiresAt > Date.now()) {
-    total.invoices += topUp.usageLimits.invoices;
-    // }
+  const total = {
+    invoices: this.baseUsageLimits?.invoices || 0,
+    unlimited: this.baseUsageLimits?.unlimited || false,
+  };
+
+  (this.topUps || []).forEach((topUp) => {
+    // Jodi expired top-up bad dite chao, ei line uncomment koro:
+    // if (topUp.expiresAt && topUp.expiresAt <= Date.now()) return;
+    total.invoices += topUp.usageLimits?.invoices || 0;
   });
+
   return total;
 });
 
@@ -83,6 +89,8 @@ const PaymentSchema = new mongoose.Schema(
     notes: String,
     kind: { type: String, enum: ['plan', 'topup', 'ai'], default: 'plan' },
     aiCredit: { type: Number, default: 0 },
+    plan: { type: mongoose.Schema.Types.ObjectId, ref: 'Plan' },
+    platform: { type: String, enum: ['web', 'app'], default: 'web' },
   },
   { timestamps: true }
 );

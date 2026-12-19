@@ -7,6 +7,7 @@ import { authenticate } from '../middlewares/auth.middleware.js';
 const router = Router();
 
 router.route('/verify-payment').post(subscriptionController.verifyPayment);
+router.route('/payment-result').get(subscriptionController.paymentResultPage);
 router.use(authenticate);
 router.route('/ai-plan').get(subscriptionController.getAiPlan);
 router.route('/get-free').post(subscriptionController.createOrRenewFreePlan);

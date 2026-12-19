@@ -4,6 +4,8 @@ import { getUsage, resetUsage } from '../services/usage.service.js';
 import { ApiResponse } from '../utils/responseHandler.js';
 import { getAiPlanInfo } from '../services/aiCredit.service.js';
 // import pick from '../utils/pick.js';
+import config from '../config/config.js';
+import logger from '../config/logger.js';
 
 export const getActivePlans = expressAsyncHandler(async (req, res) => {
   const plans = await subscriptionService.getActivePlans();
@@ -15,7 +17,12 @@ export const createOrRenewFreePlan = expressAsyncHandler(async (req, res) => {
   return new ApiResponse(200, subscription, 'Subscription created successfully!').send(res);
 });
 export const initiatePayment = expressAsyncHandler(async (req, res) => {
-  const payment = await subscriptionService.initiatePayment(req.body.planId, req.user.store, req.body.amount);
+  const payment = await subscriptionService.initiatePayment(
+    req.body.planId,
+    req.user.store,
+    req.body.amount,
+    req.body.platform // 'web' ba 'app'
+  );
   return new ApiResponse(200, payment, 'Payment initiated successfully!').send(res);
 });
 export const getAiPlan = expressAsyncHandler(async (req, res) => {
@@ -23,23 +30,55 @@ export const getAiPlan = expressAsyncHandler(async (req, res) => {
   return new ApiResponse(200, data, 'AI plan fetched successfully!').send(res);
 });
 export const verifyPayment = expressAsyncHandler(async (req, res) => {
-  const subscription = await subscriptionService.verifyAndCreateSubscription(req.body);
-  if (!subscription) {
-    return res.redirect(`billing://payment-failure?txnid=${req.body.txnid}&amount=${req.body.amount}&status=failure`);
-    //     return res.send(`
-    //     <html>
-    //      <head>
-    //         <meta http-equiv="refresh" content="0;url=billing://payment-success?txnid=${req.body.txnid}&amount=${req.body.amount}&status=success" />
-    //       </head>
-    //         <body>
-    //             Redirecting...
-    //         </body>
-    //     </html>
-    // `);
+  const { txnid = '' } = req.body;
+  let status = 'failure';
+  let platform = 'web';
+  let amount = req.body.amount || '';
+
+  try {
+    const result = await subscriptionService.verifyAndCreateSubscription(req.body);
+    status = result.status; // 'success' | 'failure' | 'pending'
+    platform = result.payment.platform;
+    amount = result.payment.amount;
+  } catch (err) {
+    logger.error(err, `verifyPayment failed txnid=${txnid}`);
   }
-  // return new ApiResponse(200, subscription, 'Payment verified successfully!').send(res);
-  return res.redirect(`billing://payment-success?txnid=${req.body.txnid}&amount=${req.body.amount}&status=success`);
+
+  const qs = new URLSearchParams({ txnid, amount: String(amount), status }).toString();
+
+  let target;
+  if (platform === 'app') {
+    target = `${config.appBaseUrl}/api/subscription/payment-result?${qs}`;
+  } else {
+    // Web: tomar existing Next.js page-gulo
+    const page = status === 'failure' ? 'payment-failure' : 'payment-success';
+    target = `${config.frontendUrl}/dashboard/pricing/${page}?${qs}`;
+  }
+
+  return res.redirect(303, target);
 });
+export const paymentResultPage = (req, res) => {
+  const txnid = String(req.query.txnid || '');
+  const amount = String(req.query.amount || '');
+  const status = req.query.status === 'success' ? 'success' : 'failure';
+
+  const qs = new URLSearchParams({ txnid, amount, status }).toString();
+  const deepLink = `billing://payment-${status}?${qs}`.replace(/&/g, '&amp;');
+
+  res.status(200).send(`<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta http-equiv="refresh" content="0;url=${deepLink}" />
+    <title>Payment ${status}</title>
+  </head>
+  <body style="font-family:sans-serif;text-align:center;padding-top:60px">
+    <p>Payment ${status === 'success' ? 'successful' : 'failed'}. Redirecting to app...</p>
+    <p><a href="${deepLink}">Open app</a></p>
+  </body>
+</html>`);
+};
 export const getActiveSubscription = expressAsyncHandler(async (req, res) => {
   const subscription = await subscriptionService.getCurrentSubscription(req.user.store);
   if (!subscription) return new ApiResponse(200, null, 'No active subscription found for this store!').send(res);

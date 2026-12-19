@@ -58,7 +58,7 @@ app.set('trust proxy', true);
 
 app.get('/test', (req, res) => {
   res.status(200).json({
-    message: 'Amdaani Backend is running! from kingshuk',
+    message: 'Amdaani Backend is running! from mousom',
     version: '1.0.0',
     timestamp: new Date(),
   });

@@ -1,10 +1,30 @@
 import * as yup from 'yup';
 
+// yup-er built-in .url() localhost reject kore, tai custom validator
+const isValidUrl = (value) => {
+  if (!value) return true; // empty hole required() handle korbe
+  try {
+    const parsed = new URL(value);
+    return ['http:', 'https:'].includes(parsed.protocol);
+  } catch {
+    return false;
+  }
+};
+
+const urlString = (label) =>
+  yup.string().test('is-url', `${label} must be a valid URL`, isValidUrl);
+
 // Define environment variable validation schema using yup
 const envVarsSchema = yup.object({
   NODE_ENV: yup.string().oneOf(['production', 'development', 'test']).required(),
   PORT: yup.number().default(3000),
-  APP_BASE_URL: yup.string(),
+
+  // Production-e required + valid URL, dev/test-e optional
+  APP_BASE_URL: urlString('APP_BASE_URL').when('NODE_ENV', {
+    is: 'production',
+    then: (schema) => schema.required('APP_BASE_URL is required in production'),
+  }),
+
   ALLOWED_ORIGINS: yup.string().required(),
   MONGODB_URL: yup.string().required('MongoDB URL is required'),
   JWT_SECRET: yup.string().required('JWT secret key is required'),
@@ -15,19 +35,21 @@ const envVarsSchema = yup.object({
   COOKIE_DOMAIN: yup.string(),
   R2_BUCKET_NAME: yup.string().required(),
   R2_PUBLIC_BUCKET_NAME: yup.string().required(),
-  R2_ENDPOINT: yup.string().url().required(),
-  R2_PUBLIC_ENDPOINT: yup.string().url(),
+  R2_ENDPOINT: urlString('R2_ENDPOINT').required('R2_ENDPOINT is required'),
+  R2_PUBLIC_ENDPOINT: urlString('R2_PUBLIC_ENDPOINT'),
   R2_ACCESS_KEY_ID: yup.string().required(),
   R2_SECRET_ACCESS_KEY: yup.string().required(),
   PAYU_TEST_MODE: yup.string().default('true'),
+  FRONTEND_URL: urlString('FRONTEND_URL').required('FRONTEND_URL is required'),
   PAYU_KEY: yup.string().required(),
   PAYU_SALT: yup.string().required(),
-  // PAYU_REDIRECT_URL: yup.string().required(),
-  // PAYU_CANCEL_URL: yup.string().required(),
-  // PAYU_SUCCESS_URL: yup.string().required(),
-  // PAYU_FAILURE_URL: yup.string().required(),
-  // PAYU_WEBHOOK_URL: yup.string().required(),
-  // PAYU_MERCHANT_KEY: yup.string().required(),
+
+  // Email (SMTP)
+  EMAIL_HOST: yup.string(),
+  EMAIL_PORT: yup.number(),
+  EMAIL_USER: yup.string(),
+  EMAIL_PASS: yup.string(),
+  EMAIL_FROM: yup.string(),
 });
 
 // Validate environment variables
@@ -46,6 +68,8 @@ const envVars = validateEnv(envVarsSchema, process.env);
 const config = {
   env: envVars.NODE_ENV,
   port: envVars.PORT,
+  // Production-e APP_BASE_URL always thakbe (schema guarantee kore),
+  // tai localhost fallback sudhu dev/test-e kaj korbe
   appBaseUrl: envVars.APP_BASE_URL || 'http://localhost:8080',
   mongoose: {
     url: `${envVars.MONGODB_URL}${envVars.NODE_ENV === 'test' ? '-test' : ''}`,
@@ -75,13 +99,13 @@ const config = {
     salt: envVars.PAYU_SALT,
     testMode: envVars.PAYU_TEST_MODE === 'true',
   },
-  email:{
+  email: {
     host: envVars.EMAIL_HOST,
     port: envVars.EMAIL_PORT,
     user: envVars.EMAIL_USER,
     pass: envVars.EMAIL_PASS,
-    from: envVars.EMAIL_FROM
-  }
+    from: envVars.EMAIL_FROM,
+  },
 };
 
 export default config;

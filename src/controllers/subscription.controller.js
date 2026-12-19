@@ -6,6 +6,7 @@ import { getAiPlanInfo } from '../services/aiCredit.service.js';
 // import pick from '../utils/pick.js';
 import config from '../config/config.js';
 import logger from '../config/logger.js';
+import { diagnosePayuHash } from '../utils/payu.js';
 
 export const getActivePlans = expressAsyncHandler(async (req, res) => {
   const plans = await subscriptionService.getActivePlans();
@@ -41,7 +42,14 @@ export const verifyPayment = expressAsyncHandler(async (req, res) => {
     platform = result.payment.platform;
     amount = result.payment.amount;
   } catch (err) {
-    logger.error(err, `verifyPayment failed txnid=${txnid}`);
+    logger.error(
+      {
+        err,
+        body: { ...req.body, hash: undefined }, // hash alada diag e ache
+        diag: config.env !== 'production' ? diagnosePayuHash(req.body) : undefined,
+      },
+      `verifyPayment failed txnid=${txnid}`
+    );
   }
 
   const qs = new URLSearchParams({ txnid, amount: String(amount), status }).toString();
@@ -50,7 +58,7 @@ export const verifyPayment = expressAsyncHandler(async (req, res) => {
   if (platform === 'app') {
     target = `${config.appBaseUrl}/api/subscription/payment-result?${qs}`;
   } else {
-    // Web: tomar existing Next.js page-gulo
+    // Web: existing Next.js page-gulo
     const page = status === 'failure' ? 'payment-failure' : 'payment-success';
     target = `${config.frontendUrl}/dashboard/pricing/${page}?${qs}`;
   }

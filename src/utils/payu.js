@@ -11,50 +11,45 @@ const fallbackEmail = (txnid) => `noemail-${txnid}@amptechnology.in`;
 
 export function diagnosePayuHash(p = {}) {
   const g = (k) => String(p[k] ?? '');
+  const received = g('hash').toLowerCase();
 
-  const build = ({ key = PAYU_KEY, withAdditional = true } = {}) => {
+  const build = ({ amount = g('amount'), email = g('email'), withAdditional = true } = {}) => {
     let str = [
       PAYU_SALT,
       g('status'),
-      '',
-      '',
-      '',
-      '',
-      '',
+      '', '', '', '', '',
       g('udf5'),
       g('udf4'),
       g('udf3'),
       g('udf2'),
       g('udf1'),
-      g('email'),
+      email,
       g('firstname'),
       g('productinfo'),
-      g('amount'),
+      amount,
       g('txnid'),
-      key,
+      PAYU_KEY,
     ].join('|');
     if (withAdditional && p.additionalCharges) str = `${p.additionalCharges}|${str}`;
     return str;
   };
 
-  const received = g('hash').toLowerCase();
   const check = (str) => sha512(str) === received;
+  const amt = Number(p.amount);
 
   return {
-    receivedKeys: Object.keys(p),
     hasHash: Boolean(p.hash),
+    receivedAmount: g('amount'),
     keyInBodyMatchesEnv: p.key === PAYU_KEY,
     keyLen: PAYU_KEY?.length,
     saltLen: PAYU_SALT?.length,
-    keyHasWhitespace: PAYU_KEY !== PAYU_KEY?.trim() || PAYU_SALT !== PAYU_SALT?.trim(),
+    hasAdditionalCharges: Boolean(p.additionalCharges),
     matches: {
       standard: check(build()),
+      amountAs2Decimals: Number.isFinite(amt) ? check(build({ amount: amt.toFixed(2) })) : false,
+      amountAs1Decimal: Number.isFinite(amt) ? check(build({ amount: amt.toFixed(1) })) : false,
       withoutAdditionalCharges: check(build({ withAdditional: false })),
-      keyFromBody: check(build({ key: g('key') })),
     },
-    // salt masked, log e safe
-    hashString: build().replace(PAYU_SALT, '***SALT***'),
-    received,
   };
 }
 

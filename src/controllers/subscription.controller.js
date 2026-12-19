@@ -44,9 +44,8 @@ export const verifyPayment = expressAsyncHandler(async (req, res) => {
   } catch (err) {
     logger.error(
       {
-        err,
-        body: { ...req.body, hash: undefined }, // hash alada diag e ache
-        diag: config.env !== 'production' ? diagnosePayuHash(req.body) : undefined,
+        err: { message: err.message, statusCode: err.statusCode },
+        diag: diagnosePayuHash(req.body),
       },
       `verifyPayment failed txnid=${txnid}`
     );

@@ -15,8 +15,9 @@ import { Purchase } from '../models/purchase.model.js';
 import { parseTimestampRange } from '../utils/dateRange.js';
 import { buildVoiceDraft, buildImageDraft } from '../services/voiceInvoice.service.js';
 import { resolveVoiceNavigation } from '../services/voiceNavigation.service.js';
-import { getAiCreditSummary } from '../services/aiCredit.service.js';
 import { getCurrentSubscription } from '../services/subscription.services.js';
+import { getAiCreditSummary, MAX_AUDIO_SECONDS } from '../services/aiCredit.service.js';
+import { assertVoiceOwner } from '../services/voiceAuth.service.js';
 
 export const createInvoice = expressAsyncHandler(async (req, res) => {
   req.body.store = req.user.store;
@@ -848,6 +849,15 @@ export const getCancelledSalesReport = expressAsyncHandler(async (req, res) => {
 export const parseVoiceInvoice = expressAsyncHandler(async (req, res) => {
   if (!req.file?.buffer?.length) throw new ApiError(400, 'Audio file is required (field name: audio)');
 
+  if (process.env.VOICE_AUTH_FOR_BILLING === 'true') {
+    await assertVoiceOwner({
+      userId: req.user.id,
+      file: req.file,
+      maxSeconds: MAX_AUDIO_SECONDS,
+      purpose: 'voice billing',
+    });
+  }
+
   const draft = await buildVoiceDraft(req.user.store, req.user.id, req.file, req.subscription);
   return new ApiResponse(200, draft, 'Draft ready').send(res);
 });
@@ -866,13 +876,11 @@ export const getAiCredit = expressAsyncHandler(async (req, res) => {
 });
 
 export const voiceNavigate = expressAsyncHandler(async (req, res) => {
-  const text = String(req.body?.text || '').trim();
-  const hasAudio = Boolean(req.file?.buffer?.length);
+  if (!req.file?.buffer?.length) throw new ApiError(400, 'Audio file is required (field name: audio)');
 
-  if (!hasAudio && (!text || text.length > 300)) {
-    throw new ApiError(400, 'Audio file (field: audio) or text (max 300 characters) is required');
-  }
+  // only the registered voice of this user may continue
+  await assertVoiceOwner({ userId: req.user.id, file: req.file });
 
-  const result = await resolveVoiceNavigation({ text, file: req.file });
+  const result = await resolveVoiceNavigation({ file: req.file });
   return new ApiResponse(200, result, result.found ? 'Navigation ready' : 'Please clarify').send(res);
 });

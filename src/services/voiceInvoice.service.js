@@ -4,7 +4,10 @@ import {
   PAYMENT_METHODS,
   PAYMENT_TYPES,
   round2,
+  round3,
   fyCode,
+  convertQty,
+  productUnit,
   loadContext,
   askAI,
   resolveItems,
@@ -22,6 +25,80 @@ const nextInvoiceNumber = async (store) => {
   return `${store.settings?.invoicePrefix || 'INV'}-${fy}-${next}`;
 };
 
+// ======================================================================
+// Stock (only when the store has stock management ON)
+// The bill gets what is in stock, the rest goes to stockIssues so the app can ask
+// "do you want to add this stock?". With stock management OFF nothing is limited.
+// All numbers in stockIssues are in the product's own unit.
+// ======================================================================
+const applyStockLimits = (store, lines) => {
+  if (!store.settings?.stockManagement) return { lines, issues: [], warnings: [] };
+
+  const free = new Map(); // productId -> stock not used by an earlier line of this order
+  const out = [];
+  const issues = [];
+  const warnings = [];
+
+  for (const line of lines) {
+    const { p } = line;
+
+    // a product that could not be saved has no stock record to check
+    if (!p) {
+      out.push(line);
+      continue;
+    }
+
+    const id = String(p._id);
+    const pUnit = productUnit(p);
+    if (!free.has(id)) free.set(id, Math.max(0, Number(p.currentStock) || 0));
+
+    // what this line needs, in the product's unit
+    const need = line.unit === pUnit ? line.qty : convertQty(line.qty, line.unit, pUnit);
+    if (need === null) {
+      warnings.push(`"${p.name}": stock not checked because ${line.unit} cannot be converted to ${pUnit}`);
+      out.push(line);
+      continue;
+    }
+
+    const available = free.get(id);
+    if (need <= available) {
+      free.set(id, round3(available - need));
+      out.push(line);
+      continue;
+    }
+
+    // not enough stock: bill only what is available
+    const shortfall = round3(need - available);
+    free.set(id, 0);
+
+    if (available > 0) {
+      const lineQty = line.unit === pUnit ? available : convertQty(available, pUnit, line.unit);
+      if (lineQty && lineQty > 0) out.push({ ...line, qty: lineQty });
+    }
+
+    const ask = `Do you want to add ${shortfall} ${pUnit} to stock?`;
+    issues.push({
+      productId: id,
+      name: p.name,
+      isNewProduct: Boolean(line.isNew),
+      unit: pUnit,
+      requested: need,
+      available,
+      shortfall,
+      message: line.isNew
+        ? `New product "${p.name}" was saved with 0 stock. ${ask}`
+        : available > 0
+          ? `Only ${available} ${pUnit} of "${p.name}" in stock, ${shortfall} ${pUnit} short. ${ask}`
+          : `"${p.name}" has no stock, ${shortfall} ${pUnit} needed. ${ask}`,
+    });
+  }
+
+  return { lines: out, issues, warnings };
+};
+
+// ======================================================================
+// Invoice
+// ======================================================================
 const assembleInvoice = async (store, lines, meta, warnings) => {
   const items = [];
   let subTotal = 0;
@@ -126,6 +203,10 @@ const draftFromAI = async (store, userId, products, customers, ai) => {
     cancelled: ai.cancelledItems,
   });
 
+  // stock management ON: bill only what is in stock, report the rest
+  const stock = applyStockLimits(store, lines);
+  warnings.push(...stock.warnings);
+
   // customer said in the order: existing one is used, otherwise a new one is saved
   const found = await resolveParty({
     Model: Customer,
@@ -148,15 +229,24 @@ const draftFromAI = async (store, userId, products, customers, ai) => {
     paidAmount: ai.paidAmount ?? null,
   };
 
-  const invoice = await assembleInvoice(store, lines, meta, warnings);
-  if (!invoice.items.length) warnings.push('No product understood. Please try again.');
+  const invoice = await assembleInvoice(store, stock.lines, meta, warnings);
+  if (!invoice.items.length && !stock.issues.length) warnings.push('No product understood. Please try again.');
 
   return {
     meta,
     customer: partyInfo(found),
-    newProducts: invoice.items
-      .filter((i) => i.isNewProduct)
-      .map((i) => ({ productId: i.productId, name: i.name, quantity: i.quantity, unit: i.unit, price: i.sellingPrice || null })),
+    // taken from all lines, a new product is saved even when its stock is 0 and it is not on the bill yet
+    newProducts: lines
+      .filter((l) => l.isNew)
+      .map((l) => ({
+        productId: l.p ? String(l.p._id) : null,
+        name: l.name,
+        quantity: l.qty,
+        unit: l.unit,
+        price: l.price || null,
+      })),
+    stockManagement: Boolean(store.settings?.stockManagement),
+    stockIssues: stock.issues,
     warnings,
     invoice,
   };

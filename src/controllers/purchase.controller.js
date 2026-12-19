@@ -17,6 +17,8 @@ import mongoose from 'mongoose';
 import { Purchase } from '../models/purchase.model.js';
 import { parseTimestampRange } from '../utils/dateRange.js';
 import { buildPurchaseVoiceDraft, buildPurchaseImageDraft } from '../services/voicePurchase.service.js';
+import { assertVoiceOwner } from '../services/voiceAuth.service.js';
+import { MAX_AUDIO_SECONDS } from '../services/aiCredit.service.js';
 
 export const createPurchase = expressAsyncHandler(async (req, res) => {
   req.body.store = req.user.store;
@@ -138,9 +140,7 @@ export const getTransactionsByPurchase = expressAsyncHandler(async (req, res) =>
     throw new ApiError(400, 'Invalid purchase id.');
   }
 
-  const purchase = await Purchase.findOne({ _id: purchaseId, store: req.user.store })
-    .select('_id transactions')
-    .lean();
+  const purchase = await Purchase.findOne({ _id: purchaseId, store: req.user.store }).select('_id transactions').lean();
 
   if (!purchase) {
     throw new ApiError(404, 'Purchase not found!', [
@@ -373,6 +373,15 @@ export const getCancelledPurchaseReport = expressAsyncHandler(async (req, res) =
 
 export const parseVoicePurchase = expressAsyncHandler(async (req, res) => {
   if (!req.file?.buffer?.length) throw new ApiError(400, 'Audio file is required (field name: audio)');
+
+  if (process.env.VOICE_AUTH_FOR_BILLING === 'true') {
+    await assertVoiceOwner({
+      userId: req.user.id,
+      file: req.file,
+      maxSeconds: MAX_AUDIO_SECONDS,
+      purpose: 'voice billing',
+    });
+  }
 
   const draft = await buildPurchaseVoiceDraft(req.user.store, req.user.id, req.file, req.subscription);
   return new ApiResponse(200, draft, 'Draft ready').send(res);

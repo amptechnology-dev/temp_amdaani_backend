@@ -1,4 +1,4 @@
-import { callAI, audioMime, AUDIO_MODEL, TEXT_MODEL } from './voiceCommon.service.js';
+import { callAI, audioMime, AUDIO_MODEL } from './voiceCommon.service.js';
 
 // ======================================================================
 // Screens = route names of the mobile app (Amdaani navigation guide)
@@ -184,20 +184,16 @@ const buildAsk = (keys, transcript) => ({
   transcript,
 });
 
-// text = typed or already transcribed words | file = multer audio file
-export const resolveVoiceNavigation = async ({ text = '', file = null }) => {
-  const hasAudio = Boolean(file?.buffer?.length);
+// file = multer audio file. The caller must already have checked that it is the registered voice.
+export const resolveVoiceNavigation = async ({ file }) => {
+  const user = [
+    { text: 'Which screen does the user want to open? The audio follows.' },
+    { inlineData: { mimeType: audioMime(file), data: file.buffer.toString('base64') } },
+  ];
 
-  const user = hasAudio
-    ? [
-        { text: 'Which screen does the user want to open? The audio follows.' },
-        { inlineData: { mimeType: audioMime(file), data: file.buffer.toString('base64') } },
-      ]
-    : String(text);
+  const ai = await callAI(buildPrompt(), user, 20000, AUDIO_MODEL);
 
-  const ai = await callAI(buildPrompt(), user, 20000, hasAudio ? AUDIO_MODEL : TEXT_MODEL);
-
-  const transcript = String(ai.transcript || (hasAudio ? '' : text)).slice(0, 300);
+  const transcript = String(ai.transcript || '').slice(0, 300);
   const screen = SCREENS[ai.screen] ? ai.screen : null;
   if (screen) return buildResult(screen, readRange(ai), transcript);
 

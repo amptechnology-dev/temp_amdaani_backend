@@ -48,10 +48,35 @@ const UNITS = ['Piece', 'Box', 'Kilogram', 'Gram', 'Liter', 'Milliliter', 'Dozen
 const UNIT_WORDS = {
   Piece: ['piece', 'pieces', 'pcs', 'pc', 'pic', 'nos', 'unit', 'units', 'পিস', 'পিছ', 'पीस', 'नग'],
   Box: ['box', 'boxes', 'বক্স', 'বাক্স', 'बॉक्स', 'बक्सा', 'डिब्बा'],
-  Kilogram: ['kilogram', 'kilograms', 'kg', 'kgs', 'kilo', 'kilos', 'কেজি', 'কিলো', 'কিলোগ্রাম', 'किलो', 'किलोग्राम', 'केजी', 'किग्रा'],
+  Kilogram: [
+    'kilogram',
+    'kilograms',
+    'kg',
+    'kgs',
+    'kilo',
+    'kilos',
+    'কেজি',
+    'কিলো',
+    'কিলোগ্রাম',
+    'किलो',
+    'किलोग्राम',
+    'केजी',
+    'किग्रा',
+  ],
   Gram: ['gram', 'grams', 'gm', 'gms', 'g', 'গ্রাম', 'ग्राम'],
   Liter: ['liter', 'liters', 'litre', 'litres', 'ltr', 'ltrs', 'lt', 'l', 'লিটার', 'लीटर'],
-  Milliliter: ['milliliter', 'milliliters', 'millilitre', 'millilitres', 'ml', 'mls', 'মিলি', 'মিলিলিটার', 'मिली', 'मिलीलीटर'],
+  Milliliter: [
+    'milliliter',
+    'milliliters',
+    'millilitre',
+    'millilitres',
+    'ml',
+    'mls',
+    'মিলি',
+    'মিলিলিটার',
+    'मिली',
+    'मिलीलीटर',
+  ],
   Dozen: ['dozen', 'dozens', 'doz', 'dzn', 'dz', 'ডজন', 'दर्जन'],
 };
 
@@ -92,7 +117,11 @@ export const toTitle = (s) =>
     .replace(/\p{L}+/gu, (w) => (w === w.toLowerCase() ? w[0].toUpperCase() + w.slice(1) : w))
     .slice(0, 100);
 
-const cleanText = (s, max) => String(s || '').replace(/\s+/g, ' ').trim().slice(0, max);
+const cleanText = (s, max) =>
+  String(s || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, max);
 const escapeRegex = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 // 10 digit Indian mobile number, or '' when it is not valid
@@ -111,9 +140,11 @@ for (const [label, list] of Object.entries(UNIT_WORDS)) {
 
 // "kg" / "কেজি" / "Kilogram" -> "Kilogram"; unknown or empty -> null
 const normalizeUnit = (raw) => UNIT_ALIAS.get(clean(raw)) || null;
+// the unit a product is stocked in
+export const productUnit = (p) => normalizeUnit(p.unit) || String(p.unit || '').trim() || DEFAULT_UNIT;
 
 // null when the two units cannot be converted into each other
-const convertQty = (qty, from, to) => {
+export const convertQty = (qty, from, to) => {
   const a = FACTORS[from];
   const b = FACTORS[to];
   if (!a || !b || a[0] !== b[0]) return null;
@@ -236,7 +267,8 @@ const namesText = (list, max) =>
     .map((x) => `- ${String(x.name).replace(/\s+/g, ' ').trim().slice(0, 60)}`)
     .join('\n') || '- (none)';
 
-const ITEM_JSON = '{"name":"","quantity":null,"unit":null,"price":null,"lineTotal":null,"gstRate":null,"withTax":false}';
+const ITEM_JSON =
+  '{"name":"","quantity":null,"unit":null,"price":null,"lineTotal":null,"gstRate":null,"withTax":false}';
 
 const AUDIO_INTRO = `You will hear a shopkeeper's order. The speech can be Bengali, Hindi, English or a mix of them (often a rural dialect, spoken fast). Listen to every word carefully, including Bengali and Hindi numbers and units. Understand it.`;
 
@@ -386,7 +418,7 @@ const matchParty = (parties, name) => {
 const loadProducts = (storeId) =>
   Product.find({ store: storeId, status: 'active' })
     .select(
-      'name hsn unit mrp sellingPrice costPrice gstRate purchaseGstRate isTaxInclusive isPurchaseTaxInclusive ' +
+      'name hsn unit mrp currentStock sellingPrice costPrice gstRate purchaseGstRate isTaxInclusive isPurchaseTaxInclusive ' +
         'discountType discountPercentage discountPrice purchaseDiscount purchaseDiscountType purchaseDiscountPercentage'
     )
     .lean();
@@ -437,8 +469,7 @@ export const askAI = async ({ source, kind, storeId, userId, subscription, file,
     subscription,
     feature: isAudio ? 'voice' : 'image',
     ...(isAudio ? { seconds } : {}),
-    call: (onUsage) =>
-      callAI(system, parts, isAudio ? 30000 : 40000, isAudio ? AUDIO_MODEL : IMAGE_MODEL, onUsage),
+    call: (onUsage) => callAI(system, parts, isAudio ? 30000 : 40000, isAudio ? AUDIO_MODEL : IMAGE_MODEL, onUsage),
   });
 
   console.log(
@@ -455,8 +486,7 @@ export const askAI = async ({ source, kind, storeId, userId, subscription, file,
 const productGst = (kind, p) =>
   kind === 'purchase' ? Number(p.purchaseGstRate) || Number(p.gstRate) || 0 : Number(p.gstRate) || 0;
 
-const productPrice = (kind, p) =>
-  kind === 'purchase' ? Number(p.costPrice) || 0 : Number(p.sellingPrice) || 0;
+const productPrice = (kind, p) => (kind === 'purchase' ? Number(p.costPrice) || 0 : Number(p.sellingPrice) || 0);
 
 // GST percent said by the speaker (0..28) or null
 const readGst = (raw, name, warnings) => {
@@ -517,8 +547,6 @@ const addLine = (lines, key, entry) => {
 export const resolveItems = async ({ kind, store, userId, products, rows, cancelled }) => {
   const lines = new Map();
   const warnings = [];
-  const sale = kind === 'sale';
-  let stockWarned = false;
 
   for (const c of Array.isArray(cancelled) ? cancelled : []) {
     const n = toTitle(c);
@@ -587,7 +615,9 @@ export const resolveItems = async ({ kind, store, userId, products, rows, cancel
       const saved = productPrice(kind, p);
       if (!price && !saved) warnings.push(`"${p.name}": no price said and no saved price, amount is 0`);
       if (price && saved > 0 && (price / saved > 5 || price / saved < 0.2)) {
-        warnings.push(`"${p.name}": price ${price} per ${unit} is very different from the saved price ${saved}, please check`);
+        warnings.push(
+          `"${p.name}": price ${price} per ${unit} is very different from the saved price ${saved}, please check`
+        );
       }
 
       addLine(lines, `${p._id}|${unit}`, { p, name: p.name, qty, price, unit, gst, isNew: false });
@@ -599,7 +629,11 @@ export const resolveItems = async ({ kind, store, userId, products, rows, cancel
     const gst = saidGst !== null ? saidGst : withTax ? DEFAULT_GST : 0;
     const notes = [
       price ? '' : 'price not said, 0 saved, please set the price',
-      rawUnit ? (unsupportedUnit ? `unit "${rawUnit}" not supported, ${DEFAULT_UNIT} used` : '') : `unit not said, ${DEFAULT_UNIT} used`,
+      rawUnit
+        ? unsupportedUnit
+          ? `unit "${rawUnit}" not supported, ${DEFAULT_UNIT} used`
+          : ''
+        : `unit not said, ${DEFAULT_UNIT} used`,
       gst > 0 ? `GST ${gst}%` : '',
     ].filter(Boolean);
     const noteText = notes.length ? ` (${notes.join(', ')})` : '';
@@ -621,10 +655,6 @@ export const resolveItems = async ({ kind, store, userId, products, rows, cancel
     if (savedProduct.created) {
       products.push(p); // the same item again in this order will match this product
       warnings.push(`New product "${p.name}" saved${noteText}`);
-      if (sale && !stockWarned && store.settings?.stockManagement) {
-        stockWarned = true;
-        warnings.push('Stock management is on: new products have 0 stock, add stock before saving the bill');
-      }
       addLine(lines, `${p._id}|${unit}`, { p, name: p.name, qty, price, unit, gst, isNew: true });
     } else {
       warnings.push(`Product "${p.name}" already exists, used`);
@@ -644,7 +674,9 @@ export const resolveParty = async ({ Model, label, store, userId, parties, said,
   const name = toTitle(said.name);
   const mobile = normalizeMobile(said.mobile);
   const address = cleanText(said.address, 150);
-  const gstRaw = String(said.gstNumber || '').replace(/\s+/g, '').toUpperCase();
+  const gstRaw = String(said.gstNumber || '')
+    .replace(/\s+/g, '')
+    .toUpperCase();
   const gstNumber = GST_RE.test(gstRaw) ? gstRaw : '';
   const Label = label[0].toUpperCase() + label.slice(1);
 
@@ -716,7 +748,9 @@ export const resolveParty = async ({ Model, label, store, userId, parties, said,
           warnings.push(`Mobile ${mobile} saved on the existing ${label} "${party.name}"`);
         } else {
           ({ party, created } = await create(true));
-          warnings.push(created ? `New ${label} "${name}" (${mobile}) created` : `${Label} "${party.name}" already exists, used`);
+          warnings.push(
+            created ? `New ${label} "${name}" (${mobile}) created` : `${Label} "${party.name}" already exists, used`
+          );
         }
       }
     } else {
@@ -750,7 +784,9 @@ export const resolveParty = async ({ Model, label, store, userId, parties, said,
   } catch (err) {
     console.error(`[voice] ${label} step failed:`, err.name, err.code || '', err.message);
     if (err?.code === 11000 && !mobile) {
-      console.error(`[voice] old ${label}s index (store_1_mobile_1) is still in the database, replace it with the partial index`);
+      console.error(
+        `[voice] old ${label}s index (store_1_mobile_1) is still in the database, replace it with the partial index`
+      );
     }
     const hint = process.env.NODE_ENV === 'production' ? '' : ` (${err.message})`;
     warnings.push(`${Label} "${name || mobile}" could not be saved${hint}`);
@@ -758,14 +794,16 @@ export const resolveParty = async ({ Model, label, store, userId, parties, said,
     created = false;
   }
 
-  const fullAddress = party ? [party.address, party.city, party.state, party.postalCode].filter(Boolean).join(', ') : '';
+  const fullAddress = party
+    ? [party.address, party.city, party.state, party.postalCode].filter(Boolean).join(', ')
+    : '';
 
   return {
     party,
     created,
     name: party?.name || name,
     mobile: party?.mobile || mobile,
-    address: address || fullAddress, 
+    address: address || fullAddress,
     gstNumber: gstNumber || party?.gstNumber || '',
     state: party?.state || '',
   };

@@ -71,5 +71,7 @@ import batchRoutes from './batch.routes.js';
 router.use('/batch', batchRoutes);
 import challanRoute from './challan.route.js';
 router.use('/challan', challanRoute);
+import voiceAuthRoutes from './voiceAuth.routes.js';
+router.use('/v1/voice-auth', voiceAuthRoutes);
 
 export default router;

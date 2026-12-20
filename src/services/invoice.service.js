@@ -20,6 +20,8 @@ import { json } from 'express';
 import { Transaction } from '../models/transaction.model.js';
 import { StockTransactionType } from '../config/constants.js';
 import { allocateBatchesForSale, restoreBatchesForSale } from './batch.service.js';
+// negative stock is allowed only for bills that come from voice / image billing
+const NEGATIVE_STOCK_SOURCES = ['voice', 'image'];
 
 export const createInvoice = async (data) => {
   const { items = [] } = data;
@@ -39,6 +41,12 @@ export const createInvoice = async (data) => {
       message: 'Store data not found',
     });
   }
+
+  // The user confirmed "make the stock negative" on a voice / image bill.
+  // Manual billing can never use this, so its stock check stays as before.
+  const allowNegativeStock =
+    (data.allowNegativeStock === true || data.allowNegativeStock === 'true') &&
+    NEGATIVE_STOCK_SOURCES.includes(data.billingSource);
 
   const session = await mongoose.startSession();
 
@@ -63,12 +71,14 @@ export const createInvoice = async (data) => {
       });
     }
 
-    // ✅ Stock check
-    await assertSufficientStock({
-      storeId: data.store,
-      items: invoiceItems,
-      session,
-    });
+    // ✅ Stock check (skipped only when the user confirmed negative stock on a voice / image bill)
+    if (!allowNegativeStock) {
+      await assertSufficientStock({
+        storeId: data.store,
+        items: invoiceItems,
+        session,
+      });
+    }
 
     const customerId = await findOrCreateCustomer(
       data.store,
@@ -87,8 +97,11 @@ export const createInvoice = async (data) => {
       session
     );
 
+    // allowNegativeStock / billingSource are not invoice fields, keep them out of the document
+    const { allowNegativeStock: _a, billingSource: _b, ...invoiceData } = data;
+
     const invoiceDoc = {
-      ...data,
+      ...invoiceData,
       items: invoiceItems,
       customer: customerId,
       userId: data.userId,
@@ -152,7 +165,7 @@ export const createInvoice = async (data) => {
       session
     );
 
-    await createupdateStockAfterSale(invoice, session);
+    await createupdateStockAfterSale(invoice, session, { allowNegativeStock });
     await allocateBatchesForSale(invoice, session);
 
     await session.commitTransaction();

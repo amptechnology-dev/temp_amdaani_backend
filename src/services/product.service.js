@@ -424,6 +424,9 @@ const adjustProductStockForSale = async (data, session = null) => {
     purchaseId = null,
 
     remarks = '',
+
+    // true -> stock may go below 0 (only for confirmed voice / image bills)
+    skipStockCheck = false,
   } = data;
 
   // ==========================
@@ -450,7 +453,7 @@ const adjustProductStockForSale = async (data, session = null) => {
   // ATOMIC STOCK UPDATE
   // negative quantity = OUT (sale e stock kome)
   // ==========================
-  const mustCheckStock = safeQuantity < 0 && (await isStockManagementOn(product.store, session));
+  const mustCheckStock = safeQuantity < 0 && !skipStockCheck && (await isStockManagementOn(product.store, session));
 
   const filter = { _id: product._id };
   if (mustCheckStock) {
@@ -468,7 +471,7 @@ const adjustProductStockForSale = async (data, session = null) => {
       {
         source: 'body',
         field: 'items',
-        message: `Insufficient stock for ${product.name}. Available: ${Number(product.currentStock || 0)}, Required: ${Math.abs(safeQuantity)}, Available: ${Math.max(Number(product.currentStock || 0), 0)}, Available: ${Math.max(Number(product.currentStock || 0), 0)}`,
+        message: `Insufficient stock for ${product.name}. Available: ${Math.max(Number(product.currentStock || 0), 0)}, Required: ${Math.abs(safeQuantity)}`,
       },
     ]);
   }
@@ -884,6 +887,10 @@ export const reverseStockAfterSale = async (sale, session = null) => {
   const { items = [], date, _id: saleId } = sale;
   if (!items.length) return;
 
+  // stock management OFF -> stock was never touched by this sale, so nothing to give back
+  const storeId = sale.store?._id ?? sale.store;
+  if (!(await isStockManagementOn(storeId, session))) return;
+
   console.log('reverse sale => ', items);
 
   // ✅ Delete old stock transactions tied to this sale
@@ -895,14 +902,17 @@ export const reverseStockAfterSale = async (sale, session = null) => {
     { session }
   );
 
-  // ✅ Reverse each item by applying negative quantity
+  // ✅ Give the stock back for each item
   for (const item of items) {
+    // inline items (no linked product) never touched stock
+    if (!item.product) continue;
+
     await adjustProductStockForSale(
       {
         productId: item.product,
         date: date || new Date(),
         transactionType: StockTransactionType.SALE_REVERSE,
-        quantity: item.previousQuantity ?? item.quantity, // 👈 negative to add stock back
+        quantity: item.previousQuantity ?? item.quantity, // positive = stock comes back
         rate: item.rate ?? item.salePrice ?? 0,
         saleId,
         remarks: `Sale reversed for ${item.previousQuantity ?? item.quantity} units`,
@@ -939,12 +949,13 @@ export const reverseStockAfterSale = async (sale, session = null) => {
 //   }
 // };
 
-export const createupdateStockAfterSale = async (sale, session = null) => {
-  const { items = [], store } = sale;
+export const createupdateStockAfterSale = async (sale, session = null, { allowNegativeStock = false } = {}) => {
+  const { items = [] } = sale;
   if (!items.length) return;
 
-  const stockEnabled = sale.storeSettings?.stockManagement ?? true;
-  if (!stockEnabled) return;
+  // ✅ Stock management OFF -> stock is not touched at all, so it can never go negative
+  const storeId = sale.store?._id ?? sale.store;
+  if (!(await isStockManagementOn(storeId, session))) return;
 
   console.log('update stock sale ===> ', JSON.stringify(items));
 
@@ -961,18 +972,12 @@ export const createupdateStockAfterSale = async (sale, session = null) => {
         productId,
         date: sale.invoiceDate || new Date(),
         transactionType: StockTransactionType.SALE,
-        quantity: -quantity, // 👈 negative = OUT (opposite of purchase)
+        quantity: -quantity, // negative = OUT
         rate: item.sellingPrice ?? item.rate ?? item.price ?? 0,
         saleId: sale._id,
-        purchasePrice: item.costPrice ?? item.purchasePrice,
-        salePrice: item.sellingPrice ?? item.rate,
-        sellingDiscount: item.sellingDiscount,
-        purchaseDiscount: item.purchaseDiscount,
-        isTaxInclusive: item.isTaxInclusive,
-        isPurchaseTaxInclusive: item.isPurchaseTaxInclusive,
-        hsn: item.hsn,
-        gstRate: item.gstRate,
         remarks: `Sale deducted for ${quantity} units`,
+        // voice / image bill where the user said "yes, make the stock negative"
+        skipStockCheck: allowNegativeStock,
       },
       session
     );
@@ -980,11 +985,13 @@ export const createupdateStockAfterSale = async (sale, session = null) => {
 };
 
 export const updateStockAfterSale = async (sale, session = null) => {
-  const { items = [], store } = sale;
+  const { items = [] } = sale;
   if (!items.length) return;
 
-  const stockEnabled = sale.storeSettings?.stockManagement ?? true;
-  if (!stockEnabled) return;
+  // ✅ Stock management OFF -> stock is not touched at all, so it can never go negative
+  // (edit payload may not carry the store, so fall back to the saved invoice)
+  const storeId = sale.store ?? (await Invoice.findById(sale._id).select('store').session(session).lean())?.store;
+  if (!(await isStockManagementOn(storeId, session))) return;
 
   console.log('update stock sale ===> ', JSON.stringify(items));
 
@@ -996,26 +1003,14 @@ export const updateStockAfterSale = async (sale, session = null) => {
     const quantity = Number(item.quantity ?? item.qty ?? 0);
     if (!quantity) continue;
 
-    console.log('--->', quantity);
-
-    console.log('productId', productId);
-
     await adjustProductStockForSale(
       {
         productId,
         date: sale.invoiceDate || new Date(),
         transactionType: StockTransactionType.SALE_REVERSE,
-        quantity: -quantity, // 👈 negative = OUT (opposite of purchase)
+        quantity: -quantity, // negative = OUT
         rate: item.sellingPrice ?? item.rate ?? item.price ?? 0,
         saleId: sale._id,
-        purchasePrice: item.costPrice ?? item.purchasePrice,
-        salePrice: item.sellingPrice ?? item.rate,
-        sellingDiscount: item.sellingDiscount,
-        purchaseDiscount: item.purchaseDiscount,
-        isTaxInclusive: item.isTaxInclusive,
-        isPurchaseTaxInclusive: item.isPurchaseTaxInclusive,
-        hsn: item.hsn,
-        gstRate: item.gstRate,
         remarks: `Sale deducted for ${quantity} units`,
       },
       session

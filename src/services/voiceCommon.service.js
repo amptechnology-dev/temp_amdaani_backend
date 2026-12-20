@@ -542,6 +542,21 @@ const addLine = (lines, key, entry) => {
   }
 };
 
+export const sameUnit = (a, b) => clean(a) === clean(b);
+
+// unit said by the speaker:
+// known unit -> database name ("kg" -> "Kilogram"), unknown -> kept as said ("packet" -> "Packet")
+const spokenUnit = (raw) => {
+  const text = String(raw || '').trim();
+  if (!text) return { unit: null, custom: false };
+
+  const known = normalizeUnit(text);
+  if (known) return { unit: known, custom: false };
+
+  const custom = toTitle(text).slice(0, 20);
+  return custom ? { unit: custom, custom: true } : { unit: null, custom: false };
+};
+
 // returns { lines, warnings }
 // line = { p, name, qty, price, unit, gst, isNew }   (price = ONE unit, p = null if a new product could not be saved)
 export const resolveItems = async ({ kind, store, userId, products, rows, cancelled }) => {
@@ -568,10 +583,9 @@ export const resolveItems = async ({ kind, store, userId, products, rows, cancel
     const lineTotal = positive(row.lineTotal);
     if (!price && lineTotal) price = round4(lineTotal / qty);
 
-    // ---- unit: only the database units, never empty ----
-    const rawUnit = String(row.unit || '').trim();
-    let unit = normalizeUnit(rawUnit);
-    const unsupportedUnit = Boolean(rawUnit) && !unit;
+    // ---- unit: the unit the speaker said always wins (even "Packet"), null when nothing was said ----
+    const spoken = spokenUnit(row.unit);
+    let unit = spoken.unit;
 
     // ---- GST said by the speaker ----
     const saidGst = readGst(row.gstRate, name, warnings);
@@ -582,12 +596,14 @@ export const resolveItems = async ({ kind, store, userId, products, rows, cancel
     // ============ product found ============
     if (match) {
       const p = match.product;
-      const pUnit = normalizeUnit(p.unit) || String(p.unit || '').trim() || DEFAULT_UNIT;
+      const pUnit = productUnit(p);
 
       if (!match.exact) warnings.push(`"${name}" matched to "${p.name}"`);
-      if (unsupportedUnit) warnings.push(`"${p.name}": unit "${rawUnit}" is not supported, ${pUnit} used`);
 
-      // unit differs from the product unit and no price was said: convert, so the saved price stays correct
+      // same unit written in a different way ("packet" vs "Packet") -> use the product's spelling
+      if (unit && sameUnit(unit, pUnit)) unit = pUnit;
+
+      // different unit and no price said: convert when possible, so the saved price stays correct
       if (unit && unit !== pUnit && !price) {
         const converted = convertQty(qty, unit, pUnit);
         if (converted && converted > 0) {
@@ -595,9 +611,13 @@ export const resolveItems = async ({ kind, store, userId, products, rows, cancel
           qty = converted;
           unit = pUnit;
         } else {
-          warnings.push(`"${p.name}": unit ${unit} differs from product unit ${pUnit}, price is per ${pUnit}`);
+          warnings.push(
+            `"${p.name}": unit ${unit} differs from product unit ${pUnit}, ${unit} used as said and the price is per ${unit}`
+          );
         }
       }
+
+      // no unit said -> product's own unit
       unit = unit || pUnit;
 
       // GST: the product's own rate first; tax mentioned and no rate saved -> said rate or 18%
@@ -620,20 +640,16 @@ export const resolveItems = async ({ kind, store, userId, products, rows, cancel
         );
       }
 
-      addLine(lines, `${p._id}|${unit}`, { p, name: p.name, qty, price, unit, gst, isNew: false });
+      addLine(lines, `${p._id}|${clean(unit)}`, { p, name: p.name, qty, price, unit, gst, isNew: false });
       continue;
     }
 
-    // ============ not found: save it as a new product ============
-    unit = unit || DEFAULT_UNIT;
+    // ============ not found: save it as a new product (opening stock is always 0) ============
+    unit = unit || DEFAULT_UNIT; // no unit said -> counted in Piece
     const gst = saidGst !== null ? saidGst : withTax ? DEFAULT_GST : 0;
     const notes = [
       price ? '' : 'price not said, 0 saved, please set the price',
-      rawUnit
-        ? unsupportedUnit
-          ? `unit "${rawUnit}" not supported, ${DEFAULT_UNIT} used`
-          : ''
-        : `unit not said, ${DEFAULT_UNIT} used`,
+      !spoken.unit ? `unit not said, ${DEFAULT_UNIT} used` : spoken.custom ? `unit "${unit}" used as said` : '',
       gst > 0 ? `GST ${gst}%` : '',
     ].filter(Boolean);
     const noteText = notes.length ? ` (${notes.join(', ')})` : '';
@@ -647,7 +663,7 @@ export const resolveItems = async ({ kind, store, userId, products, rows, cancel
 
     if (!savedProduct) {
       warnings.push(`"${name}" is not in products and could not be saved as a new product`);
-      addLine(lines, `new:${clean(name)}|${unit}`, { p: null, name, qty, price, unit, gst, isNew: true });
+      addLine(lines, `new:${clean(name)}|${clean(unit)}`, { p: null, name, qty, price, unit, gst, isNew: true });
       continue;
     }
 
@@ -655,10 +671,18 @@ export const resolveItems = async ({ kind, store, userId, products, rows, cancel
     if (savedProduct.created) {
       products.push(p); // the same item again in this order will match this product
       warnings.push(`New product "${p.name}" saved${noteText}`);
-      addLine(lines, `${p._id}|${unit}`, { p, name: p.name, qty, price, unit, gst, isNew: true });
+      addLine(lines, `${p._id}|${clean(unit)}`, { p, name: p.name, qty, price, unit, gst, isNew: true });
     } else {
       warnings.push(`Product "${p.name}" already exists, used`);
-      addLine(lines, `${p._id}|${unit}`, { p, name: p.name, qty, price, unit, gst: productGst(kind, p), isNew: false });
+      addLine(lines, `${p._id}|${clean(unit)}`, {
+        p,
+        name: p.name,
+        qty,
+        price,
+        unit,
+        gst: productGst(kind, p),
+        isNew: false,
+      });
     }
   }
 

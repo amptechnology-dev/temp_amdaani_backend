@@ -28,7 +28,7 @@ const invoiceItemSchema = yup.object().shape({
   mrp: yup.number().nullable().min(0, 'MRP must be 0 or greater').typeError('MRP must be a valid number'),
   gstRate: yup.number().min(0).default(0),
   isTaxInclusive: yup.boolean().default(false),
-  quantity: yup.number().required('Quantity is required').min(1, 'Quantity must be at least 1'),
+  quantity: yup.number().required('Quantity is required').moreThan(0, 'Quantity must be greater than 0'),
   discount: yup.number().min(0).default(0),
   total: yup.number().required('Total is required').min(0),
   batch: yup
@@ -82,6 +82,8 @@ export const createInvoice = {
     paymentNote: yup.string(),
     remarks: yup.string(),
     status: yup.string().oneOf(['active', 'cancelled']).default('active'),
+    allowNegativeStock: yup.boolean().default(false),
+    billingSource: yup.string().oneOf(['manual', 'voice', 'image']).default('manual'),
   }),
 };
 

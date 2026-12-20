@@ -8,6 +8,7 @@ import {
   fyCode,
   convertQty,
   productUnit,
+  sameUnit,
   loadContext,
   askAI,
   resolveItems,
@@ -26,16 +27,18 @@ const nextInvoiceNumber = async (store) => {
 };
 
 // ======================================================================
-// Stock (only when the store has stock management ON)
-// The bill gets what is in stock, the rest goes to stockIssues so the app can ask
-// "do you want to add this stock?". With stock management OFF nothing is limited.
+// Stock check (only when the store has stock management ON)
+// Lines are NEVER trimmed and the bill is NEVER blocked here. When the stock is short
+// it is reported in stockIssues, so the app can ask "Do you want to make the stock negative?".
 // All numbers in stockIssues are in the product's own unit.
+// With stock management OFF nothing is checked.
 // ======================================================================
+const NEGATIVE_STOCK_ASK = 'Do you want to make the stock negative?';
+
 const applyStockLimits = (store, lines) => {
   if (!store.settings?.stockManagement) return { lines, issues: [], warnings: [] };
 
   const free = new Map(); // productId -> stock not used by an earlier line of this order
-  const out = [];
   const issues = [];
   const warnings = [];
 
@@ -43,40 +46,35 @@ const applyStockLimits = (store, lines) => {
     const { p } = line;
 
     // a product that could not be saved has no stock record to check
-    if (!p) {
-      out.push(line);
-      continue;
-    }
+    if (!p) continue;
 
     const id = String(p._id);
     const pUnit = productUnit(p);
     if (!free.has(id)) free.set(id, Math.max(0, Number(p.currentStock) || 0));
 
     // what this line needs, in the product's unit
-    const need = line.unit === pUnit ? line.qty : convertQty(line.qty, line.unit, pUnit);
+    const need = sameUnit(line.unit, pUnit) ? line.qty : convertQty(line.qty, line.unit, pUnit);
     if (need === null) {
       warnings.push(`"${p.name}": stock not checked because ${line.unit} cannot be converted to ${pUnit}`);
-      out.push(line);
       continue;
     }
 
     const available = free.get(id);
-    if (need <= available) {
-      free.set(id, round3(available - need));
-      out.push(line);
-      continue;
-    }
+    free.set(id, Math.max(0, round3(available - need)));
 
-    // not enough stock: bill only what is available
+    if (need <= available) continue;
+
     const shortfall = round3(need - available);
-    free.set(id, 0);
 
-    if (available > 0) {
-      const lineQty = line.unit === pUnit ? available : convertQty(available, pUnit, line.unit);
-      if (lineQty && lineQty > 0) out.push({ ...line, qty: lineQty });
+    let message;
+    if (line.isNew) {
+      message = `New product "${p.name}" was saved with 0 stock, but you want ${need} ${pUnit}. ${NEGATIVE_STOCK_ASK}`;
+    } else if (available > 0) {
+      message = `Only ${available} ${pUnit} of "${p.name}" is in stock, but you want ${need} ${pUnit}. ${NEGATIVE_STOCK_ASK}`;
+    } else {
+      message = `"${p.name}" has 0 stock, but you want ${need} ${pUnit}. ${NEGATIVE_STOCK_ASK}`;
     }
 
-    const ask = `Do you want to add ${shortfall} ${pUnit} to stock?`;
     issues.push({
       productId: id,
       name: p.name,
@@ -85,15 +83,11 @@ const applyStockLimits = (store, lines) => {
       requested: need,
       available,
       shortfall,
-      message: line.isNew
-        ? `New product "${p.name}" was saved with 0 stock. ${ask}`
-        : available > 0
-          ? `Only ${available} ${pUnit} of "${p.name}" in stock, ${shortfall} ${pUnit} short. ${ask}`
-          : `"${p.name}" has no stock, ${shortfall} ${pUnit} needed. ${ask}`,
+      message,
     });
   }
 
-  return { lines: out, issues, warnings };
+  return { lines, issues, warnings };
 };
 
 // ======================================================================
@@ -190,9 +184,6 @@ const assembleInvoice = async (store, lines, meta, warnings) => {
   };
 };
 
-// ======================================================================
-// AI JSON -> invoice draft (audio and image)
-// ======================================================================
 const draftFromAI = async (store, userId, products, customers, ai) => {
   const { lines, warnings } = await resolveItems({
     kind: 'sale',
@@ -203,7 +194,7 @@ const draftFromAI = async (store, userId, products, customers, ai) => {
     cancelled: ai.cancelledItems,
   });
 
-  // stock management ON: bill only what is in stock, report the rest
+  // stock management ON: nothing is removed from the bill, short stock is only reported
   const stock = applyStockLimits(store, lines);
   warnings.push(...stock.warnings);
 
@@ -230,12 +221,12 @@ const draftFromAI = async (store, userId, products, customers, ai) => {
   };
 
   const invoice = await assembleInvoice(store, stock.lines, meta, warnings);
-  if (!invoice.items.length && !stock.issues.length) warnings.push('No product understood. Please try again.');
+  if (!invoice.items.length) warnings.push('No product understood. Please try again.');
 
   return {
     meta,
     customer: partyInfo(found),
-    // taken from all lines, a new product is saved even when its stock is 0 and it is not on the bill yet
+    // a new product is always saved with 0 stock, even when it is not on the bill yet
     newProducts: lines
       .filter((l) => l.isNew)
       .map((l) => ({
@@ -247,6 +238,8 @@ const draftFromAI = async (store, userId, products, customers, ai) => {
       })),
     stockManagement: Boolean(store.settings?.stockManagement),
     stockIssues: stock.issues,
+    // true -> show stockIssues[].message; if the user says yes, create the invoice with allowNegativeStock: true
+    needsStockConfirmation: stock.issues.length > 0,
     warnings,
     invoice,
   };

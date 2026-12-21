@@ -986,142 +986,117 @@ export const getProductWiseInvoices = async (filters = {}) => {
   return result;
 };
 
+// customer-er state (naam ba code) → 2 digit GST state code
+const GST_STATE_CODES = {
+  jammuandkashmir: '01',
+  himachalpradesh: '02',
+  punjab: '03',
+  chandigarh: '04',
+  uttarakhand: '05',
+  haryana: '06',
+  delhi: '07',
+  rajasthan: '08',
+  uttarpradesh: '09',
+  bihar: '10',
+  sikkim: '11',
+  arunachalpradesh: '12',
+  nagaland: '13',
+  manipur: '14',
+  mizoram: '15',
+  tripura: '16',
+  meghalaya: '17',
+  assam: '18',
+  westbengal: '19',
+  jharkhand: '20',
+  odisha: '21',
+  chhattisgarh: '22',
+  madhyapradesh: '23',
+  gujarat: '24',
+  dadraandnagarhavelianddamananddiu: '26',
+  maharashtra: '27',
+  karnataka: '29',
+  goa: '30',
+  lakshadweep: '31',
+  kerala: '32',
+  tamilnadu: '33',
+  puducherry: '34',
+  andamanandnicobarislands: '35',
+  telangana: '36',
+  andhrapradesh: '37',
+  ladakh: '38',
+};
+
+const toStateCode = (state) => {
+  const text = String(state || '').trim();
+  const digits = text.match(/^\d{2}/);
+  if (digits) return digits[0];
+  const key = text
+    .toLowerCase()
+    .replace(/&/g, 'and')
+    .replace(/[^a-z]/g, '');
+  return GST_STATE_CODES[key] || '';
+};
+
 export const getGstSalesReport = async (filters = {}) => {
   const { store, startDate, endDate } = filters;
 
-  const matchStage = {
-    status: { $ne: 'cancelled' }, // cancelled invoice বাদ
-  };
+  const matchStage = { status: { $ne: 'cancelled' } };
+  if (store) matchStage.store = new mongoose.Types.ObjectId(String(store));
+  if (startDate && endDate) matchStage.invoiceDate = { $gte: startDate, $lte: endDate };
 
-  if (store) {
-    matchStage.store = new mongoose.Types.ObjectId(store);
-  }
-
-  if (startDate && endDate) {
-    matchStage.invoiceDate = {
-      $gte: startDate,
-      $lte: endDate,
-    };
-  }
+  const rate = { $ifNull: ['$items.gstRate', 0] };
+  const igst = { $eq: ['$isIgst', true] };
+  const halfRate = { $divide: [rate, 2] };
+  const halfTax = { $round: [{ $divide: ['$lineTax', 2] }, 2] };
 
   const result = await Invoice.aggregate([
     { $match: matchStage },
-
+    {
+      $lookup: {
+        from: 'customers',
+        localField: 'customer',
+        foreignField: '_id',
+        as: 'cust',
+        pipeline: [{ $project: { state: 1 } }],
+      },
+    },
+    { $unwind: '$items' }, // 0% item-o thakbe
+    {
+      $addFields: {
+        lineBase: { $divide: ['$items.total', { $add: [1, { $divide: [rate, 100] }] }] },
+      },
+    },
+    { $addFields: { lineTax: { $subtract: ['$items.total', '$lineBase'] } } },
     { $sort: { invoiceDate: 1, invoiceNumber: 1 } },
-
-    { $unwind: '$items' },
-
-    { $match: { 'items.gstRate': { $gt: 0 } } },
-
     {
       $project: {
         invoiceDate: 1,
         invoiceNumber: 1,
-
-        customerName: {
-          $ifNull: ['$customerName', 'Cash Customer'],
-        },
-
-        customerGst: {
-          $ifNull: ['$customerGstNumber', '-'],
-        },
-
+        customerName: { $ifNull: ['$customerName', 'Cash Customer'] },
+        customerGst: { $ifNull: ['$customerGstNumber', '-'] },
+        customerState: { $arrayElemAt: ['$cust.state', 0] },
         item: '$items.name',
         hsn: '$items.hsn',
         unit: '$items.unit',
         quantity: '$items.quantity',
-
-        taxableValue: {
-          $round: [
-            {
-              $divide: [
-                '$items.total',
-                {
-                  $add: [
-                    1,
-                    {
-                      $divide: ['$items.gstRate', 100],
-                    },
-                  ],
-                },
-              ],
-            },
-            2,
-          ],
-        },
-
-        cgstPercent: {
-          $divide: ['$items.gstRate', 2],
-        },
-
-        sgstPercent: {
-          $divide: ['$items.gstRate', 2],
-        },
-
-        cgstAmount: {
-          $round: [
-            {
-              $divide: [
-                {
-                  $subtract: [
-                    '$items.total',
-                    {
-                      $divide: [
-                        '$items.total',
-                        {
-                          $add: [
-                            1,
-                            {
-                              $divide: ['$items.gstRate', 100],
-                            },
-                          ],
-                        },
-                      ],
-                    },
-                  ],
-                },
-                2,
-              ],
-            },
-            2,
-          ],
-        },
-
-        sgstAmount: {
-          $round: [
-            {
-              $divide: [
-                {
-                  $subtract: [
-                    '$items.total',
-                    {
-                      $divide: [
-                        '$items.total',
-                        {
-                          $add: [
-                            1,
-                            {
-                              $divide: ['$items.gstRate', 100],
-                            },
-                          ],
-                        },
-                      ],
-                    },
-                  ],
-                },
-                2,
-              ],
-            },
-            2,
-          ],
-        },
-
+        gstRate: rate,
+        isIgst: igst,
+        taxableValue: { $round: ['$lineBase', 2] },
+        cgstPercent: { $cond: [igst, 0, halfRate] },
+        sgstPercent: { $cond: [igst, 0, halfRate] },
+        igstPercent: { $cond: [igst, rate, 0] },
+        cgstAmount: { $cond: [igst, 0, halfTax] },
+        sgstAmount: { $cond: [igst, 0, halfTax] },
+        igstAmount: { $cond: [igst, { $round: ['$lineTax', 2] }, 0] },
         invoiceAmount: '$grandTotal',
       },
     },
   ]);
 
-  return result;
+  return result.map(({ customerState, ...row }) => ({
+    ...row,
+    customerStateCode: toStateCode(customerState),
+  }));
 };
 
 export const getGstPurchaseReport = async (filters = {}) => {
@@ -1135,7 +1110,6 @@ export const getGstPurchaseReport = async (filters = {}) => {
     matchStage.store = new mongoose.Types.ObjectId(store);
   }
 
-  // date string আসলে এটা ঠিক করে Date object এ convert করে full day range cover করা হলো
   if (startDate || endDate) {
     matchStage.date = {};
     if (startDate) matchStage.date.$gte = new Date(startDate);
@@ -1153,21 +1127,14 @@ export const getGstPurchaseReport = async (filters = {}) => {
 
     { $match: { 'items.gstRate': { $gt: 0 } } },
 
-    // Step 1: taxableValue নির্ণয় — tax inclusive হলে total থেকে GST বের করে আসল taxable value পাওয়া হবে
     {
       $addFields: {
         'items.taxableValue': {
-          $cond: [
-            { $eq: ['$items.isPurchaseTaxInclusive', true] },
+          $round: [
             {
-              $round: [
-                {
-                  $divide: ['$items.total', { $add: [1, { $divide: ['$items.gstRate', 100] }] }],
-                },
-                2,
-              ],
+              $divide: ['$items.total', { $add: [1, { $divide: ['$items.gstRate', 100] }] }],
             },
-            '$items.total',
+            2,
           ],
         },
       },

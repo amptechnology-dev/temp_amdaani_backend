@@ -61,10 +61,8 @@ const vendorSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
-vendorSchema.index({ store: 1, mobile: 1 }, { unique: true, sparse: true });
 vendorSchema.index({ store: 1, name: 1 });
 vendorSchema.plugin(aggregatePaginate);
 vendorSchema.index({ store: 1, mobile: 1 }, { unique: true, partialFilterExpression: { mobile: { $type: 'string' } } });
-vendorSchema.index({ store: 1, name: 1 });
 
 export const Vendor = mongoose.model('Vendor', vendorSchema);

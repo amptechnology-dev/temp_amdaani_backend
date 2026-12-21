@@ -248,6 +248,8 @@ export const exportGstSalesReportExcel = expressAsyncHandler(async (req, res) =>
     { header: 'CGST Amount', key: 'cgstAmount', width: 15 },
     { header: 'SGST %', key: 'sgstPercent', width: 10 },
     { header: 'SGST Amount', key: 'sgstAmount', width: 15 },
+    { header: 'IGST %', key: 'igstPercent', width: 10 },
+    { header: 'IGST Amount', key: 'igstAmount', width: 15 },
     { header: 'Invoice Amount', key: 'invoiceAmount', width: 15 },
   ];
 
@@ -368,6 +370,8 @@ export const exportGstPurchaseReportExcel = expressAsyncHandler(async (req, res)
     { header: 'CGST Amount', key: 'cgstAmount', width: 15 },
     { header: 'SGST %', key: 'sgstPercent', width: 10 },
     { header: 'SGST Amount', key: 'sgstAmount', width: 15 },
+    { header: 'IGST %', key: 'igstPercent', width: 10 },
+    { header: 'IGST Amount', key: 'igstAmount', width: 15 },
     { header: 'Invoice Amount', key: 'invoiceAmount', width: 15 },
   ];
 

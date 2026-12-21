@@ -11,10 +11,57 @@ import { ReferralSettings } from '../models/referralSettings.model.js';
 import { WalletTransaction } from '../models/wallettransaction.js';
 import { UserTracking } from '../models/userTracking.model.js';
 import { User } from '../models/user.model.js';
+import { Store } from '../models/store.model.js';
 import { grantAiCredit, resolveAiAmount } from './aiCredit.service.js';
 import crypto from 'crypto';
 import logger from '../config/logger.js';
+import { bootstrapBatches } from './batch.service.js';
 
+export const syncStorePlanSettings = async (storeId) => {
+  try {
+    const sub = await Subscription.findOne({
+      store: storeId,
+      status: 'active',
+      endDate: { $gte: new Date() },
+    })
+      .sort({ price: -1, createdAt: -1 })
+      .populate('plan');
+
+    if (!sub || sub.settingsSyncedAt) return;
+
+    const has = (key) => Boolean(sub.enabledFeatures?.[key] ?? sub.plan?.enabledFeatures?.[key]);
+
+    const store = await Store.findById(storeId).select('settings').lean();
+
+    let barcode = has('batchTracking');
+    let batchNumber = has('batchNumberTracking');
+
+    // duto ek sathe ON thake na: plan-e duto thakle user-er ager pochondo rakho
+    if (barcode && batchNumber) {
+      batchNumber = !!store?.settings?.batchNumberTracking;
+      barcode = !batchNumber;
+    }
+
+    await Store.updateOne(
+      { _id: storeId },
+      {
+        $set: {
+          'settings.purchaseOrderManagement': has('purchaseManagement'),
+          'settings.stockManagement': has('stockManagement'),
+          'settings.batchTracking': barcode,
+          'settings.batchNumberTracking': batchNumber,
+        },
+      }
+    );
+
+    // ager stock opening batch-e niye jao
+    if (barcode || batchNumber) await bootstrapBatches(storeId);
+
+    await Subscription.updateOne({ _id: sub._id }, { $set: { settingsSyncedAt: new Date() } });
+  } catch (err) {
+    logger.error({ storeId: String(storeId), msg: err.message }, 'plan settings sync failed');
+  }
+};
 
 export const getActivePlans = async () => {
   return Plan.find({ isActive: true });
@@ -88,10 +135,11 @@ export const createOrRenewFreePlan = async (storeId) => {
       startDate,
       endDate,
       status: 'active',
+      settingsSyncedAt: null,
     },
     { upsert: true, new: true }
   );
-
+  await syncStorePlanSettings(storeId);
   return { subscription: newSubscription, renewed: true };
 };
 
@@ -219,7 +267,7 @@ const toResult = (payment) => ({
 
 export const verifyAndCreateSubscription = async (body) => {
   const { txnid } = body;
-  if (!txnid) throw new ApiError(400, 'txnid missing');
+  if (typeof txnid !== 'string' || !txnid) throw new ApiError(400, 'txnid missing');
 
   // 1. Authenticity check: callback hash valid hole ok, na hole PayU server theke confirm
   let paymentResponse = body;
@@ -364,6 +412,8 @@ export const verifyAndCreateSubscription = async (body) => {
     claimed.method = `PayU - ${paymentResponse.mode}`;
     await claimed.save();
 
+    await syncStorePlanSettings(storeId);
+
     await UserTracking.findOneAndUpdate(
       { storeId: subscription.store },
       { $set: { planPurchased: true, planPurchasedAt: new Date(), currentStage: 'plan_purchased' } }
@@ -399,22 +449,73 @@ export const getPayments = async (storeId) => {
   return Payment.find({ store: storeId }).populate('subscription').lean();
 };
 
-async function applyTopUp(subscriptionId, topUpPlanId) {
-  const subscription = await Subscription.findById(subscriptionId);
-  const topUpPlan = await Plan.findById(topUpPlanId);
+const FEATURE_SETTING = {
+  stockManagement: 'stockManagement',
+  purchaseManagement: 'purchaseOrderManagement',
+  batchTracking: 'batchTracking',
+  batchNumberTracking: 'batchNumberTracking',
+};
 
-  if (topUpPlan.planType !== 'topup') {
+// top-up theke NOTUN pawa feature-er setting ON koro, baki setting-e haat dibe na
+const enableTopUpSettings = async (storeId, keys) => {
+  try {
+    const store = await Store.findById(storeId).select('settings').lean();
+    const $set = {};
+
+    for (const key of keys) {
+      if (FEATURE_SETTING[key]) $set[`settings.${FEATURE_SETTING[key]}`] = true;
+    }
+
+    // barcode ar batch number ek sathe ON thake na
+    const batchAlreadyOn = store?.settings?.batchTracking || store?.settings?.batchNumberTracking;
+    if (batchAlreadyOn) {
+      delete $set['settings.batchTracking'];
+      delete $set['settings.batchNumberTracking'];
+    } else if ($set['settings.batchTracking']) {
+      delete $set['settings.batchNumberTracking'];
+    }
+
+    if (!Object.keys($set).length) return;
+    await Store.updateOne({ _id: storeId }, { $set });
+
+    if ($set['settings.batchTracking'] || $set['settings.batchNumberTracking']) {
+      await bootstrapBatches(storeId);
+    }
+  } catch (err) {
+    logger.error({ storeId: String(storeId), msg: err.message }, 'top-up settings update failed');
+  }
+};
+
+async function applyTopUp(subscriptionId, topUpPlanId) {
+  const subscription = await Subscription.findById(subscriptionId).populate('plan');
+  const topUpPlan = await Plan.findById(topUpPlanId).lean();
+
+  if (topUpPlan?.planType !== 'topup') {
     throw new Error('Selected plan is not a top-up');
+  }
+
+  const features = topUpPlan.enabledFeatures || {};
+  const gained = [];
+
+  for (const [key, on] of Object.entries(features)) {
+    if (!on) continue;
+    const had = subscription.enabledFeatures?.[key] ?? subscription.plan?.enabledFeatures?.[key];
+    if (!had) gained.push(key);
+    subscription.set(`enabledFeatures.${key}`, true);
   }
 
   subscription.topUps.push({
     plan: topUpPlanId,
     appliedAt: new Date(),
-    // expiresAt: subscription.endDate, //NOTE: Topup expires at subscription end date so no need to set expiresAt
-    usageLimits: topUpPlan.usageLimits,
+    expiresAt: subscription.endDate,
+    usageLimits: { invoices: topUpPlan.usageLimits?.invoices || 0 },
+    enabledFeatures: features,
+    aiCredit: topUpPlan.ai?.credit || 0,
   });
 
-  return subscription.save();
+  const saved = await subscription.save();
+  await enableTopUpSettings(saved.store, gained);
+  return saved;
 }
 
 export const getLastSubscription = async (storeId) => {

@@ -23,7 +23,12 @@ app.use(express.urlencoded({ extended: true }));
 app.use(express.static('public'));
 // sanitize request data
 app.use((req, res, next) => {
-  const skipRoutes = ['/api/auth/logout', '/api/auth/refresh-tokens'];
+  const skipRoutes = [
+    '/api/auth/logout',
+    '/api/auth/refresh-tokens',
+    '/api/subscription/verify-payment', // PayU callback: amount-er dot lagbe
+    '/api/subscription/payment-result',
+  ];
 
   if (
     skipRoutes.includes(req.path) ||

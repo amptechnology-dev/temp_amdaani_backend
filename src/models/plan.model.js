@@ -28,6 +28,8 @@ const PlanSchema = new mongoose.Schema({
     orders: { type: Boolean, default: false },
     reports: { type: Boolean, default: false },
     purchaseManagement: { type: Boolean, default: false },
+    batchTracking: { type: Boolean, default: false },
+    batchNumberTracking: { type: Boolean, default: false },
   },
   ai: {
     // Regular plans: bonus credit + free trial

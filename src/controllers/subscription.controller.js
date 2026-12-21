@@ -87,6 +87,7 @@ export const paymentResultPage = (req, res) => {
 </html>`);
 };
 export const getActiveSubscription = expressAsyncHandler(async (req, res) => {
+  await subscriptionService.syncStorePlanSettings(req.user.store);
   const subscription = await subscriptionService.getCurrentSubscription(req.user.store);
   if (!subscription) return new ApiResponse(200, null, 'No active subscription found for this store!').send(res);
 

@@ -6,10 +6,25 @@ import * as storeSchema from '../validations/store.validation.js';
 import { uploadImage } from '../middlewares/multer.middleware.js';
 import { authorizeRoles } from '../middlewares/auth.middleware.js';
 import { roles } from '../config/roles.js';
+import { storeHasFeature } from '../services/subscription.services.js';
+import { ApiError } from '../utils/responseHandler.js';
 
 const router = Router();
 
 router.use(authenticate);
+const checkBatchPlan = async (req, res, next) => {
+  try {
+    for (const key of ['batchTracking', 'batchNumberTracking']) {
+      const turningOn = String(req.body?.settings?.[key]) === 'true';
+      if (turningOn && !(await storeHasFeature(req.user.store, key))) {
+        return next(new ApiError(403, 'This feature is not included in your plan.'));
+      }
+    }
+    return next();
+  } catch (err) {
+    return next(err);
+  }
+};
 router.route('/update-my-store').put(
   uploadImage.fields([
     { name: 'logo', maxCount: 1 },
@@ -17,6 +32,7 @@ router.route('/update-my-store').put(
     { name: 'watermarkImage', maxCount: 1 },
   ]),
   validate(storeSchema.updateStore),
+  checkBatchPlan,
   storeController.updateStore
 );
 router

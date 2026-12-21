@@ -24,6 +24,8 @@ const enabledFeatures = yup.object().shape({
   orders: yup.boolean(),
   reports: yup.boolean(),
   purchaseManagement: yup.boolean(),
+  batchTracking: yup.boolean(),
+  batchNumberTracking: yup.boolean()
 });
 
 const planType = yup.string().oneOf(['regular', 'topup', 'ai'], 'Invalid plan type');

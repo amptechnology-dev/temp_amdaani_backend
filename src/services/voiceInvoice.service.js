@@ -33,7 +33,7 @@ const nextInvoiceNumber = async (store) => {
 // All numbers in stockIssues are in the product's own unit.
 // With stock management OFF nothing is checked.
 // ======================================================================
-const NEGATIVE_STOCK_ASK = 'Do you want to make the stock negative?';
+const ADD_STOCK_ASK = 'Do you want to add the short quantity to stock and continue?';
 
 const applyStockLimits = (store, lines) => {
   if (!store.settings?.stockManagement) return { lines, issues: [], warnings: [] };
@@ -52,7 +52,6 @@ const applyStockLimits = (store, lines) => {
     const pUnit = productUnit(p);
     if (!free.has(id)) free.set(id, Math.max(0, Number(p.currentStock) || 0));
 
-    // what this line needs, in the product's unit
     const need = sameUnit(line.unit, pUnit) ? line.qty : convertQty(line.qty, line.unit, pUnit);
     if (need === null) {
       warnings.push(`"${p.name}": stock not checked because ${line.unit} cannot be converted to ${pUnit}`);
@@ -66,14 +65,9 @@ const applyStockLimits = (store, lines) => {
 
     const shortfall = round3(need - available);
 
-    let message;
-    if (line.isNew) {
-      message = `New product "${p.name}" was saved with 0 stock, but you want ${need} ${pUnit}. ${NEGATIVE_STOCK_ASK}`;
-    } else if (available > 0) {
-      message = `Only ${available} ${pUnit} of "${p.name}" is in stock, but you want ${need} ${pUnit}. ${NEGATIVE_STOCK_ASK}`;
-    } else {
-      message = `"${p.name}" has 0 stock, but you want ${need} ${pUnit}. ${NEGATIVE_STOCK_ASK}`;
-    }
+    const message = line.isNew
+      ? `New product "${p.name}" quantity ${need} ${pUnit} is not in stock. ${ADD_STOCK_ASK}`
+      : `Only ${available} ${pUnit} of "${p.name}" is in stock, but you want ${need} ${pUnit} (${shortfall} ${pUnit} short). ${ADD_STOCK_ASK}`;
 
     issues.push({
       productId: id,

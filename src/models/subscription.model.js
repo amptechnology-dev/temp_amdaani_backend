@@ -17,6 +17,8 @@ const SubscriptionSchema = new mongoose.Schema(
       orders: Boolean,
       reports: Boolean,
       purchaseManagement: Boolean,
+      batchTracking: Boolean,
+      batchNumberTracking: Boolean,
     },
     topUps: [
       {
@@ -30,10 +32,13 @@ const SubscriptionSchema = new mongoose.Schema(
         usageLimits: {
           invoices: { type: Number, default: 0 },
         },
+        enabledFeatures: { type: Object, default: {} }, 
+        aiCredit: { type: Number, default: 0 },
       },
     ],
     startDate: { type: Date, required: true },
     endDate: { type: Date, required: true },
+    settingsSyncedAt: Date,
     status: {
       type: String,
       enum: ['active', 'expired', 'canceled', 'upcoming'],

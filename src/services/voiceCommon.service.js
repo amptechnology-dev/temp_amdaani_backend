@@ -604,16 +604,15 @@ export const resolveItems = async ({ kind, store, userId, products, rows, cancel
       if (unit && sameUnit(unit, pUnit)) unit = pUnit;
 
       // different unit and no price said: convert when possible, so the saved price stays correct
-      if (unit && unit !== pUnit && !price) {
+      if (unit && unit !== pUnit) {
         const converted = convertQty(qty, unit, pUnit);
         if (converted && converted > 0) {
           warnings.push(`"${p.name}": ${qty} ${unit} converted to ${converted} ${pUnit}`);
+          if (price) price = round4((price * qty) / converted);
           qty = converted;
           unit = pUnit;
         } else {
-          warnings.push(
-            `"${p.name}": unit ${unit} differs from product unit ${pUnit}, ${unit} used as said and the price is per ${unit}`
-          );
+          warnings.push(`"${p.name}": unit ${unit} differs from product unit ${pUnit}, please check`);
         }
       }
 

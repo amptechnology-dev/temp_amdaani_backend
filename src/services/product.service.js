@@ -1007,7 +1007,7 @@ export const updateStockAfterSale = async (sale, session = null) => {
       {
         productId,
         date: sale.invoiceDate || new Date(),
-        transactionType: StockTransactionType.SALE_REVERSE,
+        transactionType: StockTransactionType.SALE,
         quantity: -quantity, // negative = OUT
         rate: item.sellingPrice ?? item.rate ?? item.price ?? 0,
         saleId: sale._id,

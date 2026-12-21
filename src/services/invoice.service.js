@@ -10,6 +10,7 @@ import {
   reverseStockAfterSale,
   createupdateStockAfterSale,
   assertSufficientStock,
+  adjustProductStock,
 } from './product.service.js';
 import { Product } from '../models/product.model.js';
 import { Purchase } from '../models/purchase.model.js';
@@ -19,9 +20,51 @@ import { Store } from '../models/store.model.js';
 import { json } from 'express';
 import { Transaction } from '../models/transaction.model.js';
 import { StockTransactionType } from '../config/constants.js';
-import { allocateBatchesForSale, restoreBatchesForSale } from './batch.service.js';
-// negative stock is allowed only for bills that come from voice / image billing
+import { allocateBatchesForSale, restoreBatchesForSale, isBatchTrackingOn } from './batch.service.js';
 const NEGATIVE_STOCK_SOURCES = ['voice', 'image'];
+
+// voice / image bill: add only the short quantity as NEW_PURCHASE before the sale
+const addShortStockAsNewPurchase = async (invoice, store, session) => {
+  if (!store.settings?.stockManagement) return;
+
+  // same product on several lines -> one total
+  const required = new Map();
+  for (const item of invoice.items) {
+    const pid = item.product?._id ?? item.product;
+    if (!pid) continue;
+    const key = String(pid);
+    const row = required.get(key) || { qty: 0, batch: null };
+    row.qty += Number(item.quantity || 0);
+    row.batch = row.batch || item.batch || null;
+    required.set(key, row);
+  }
+
+  for (const [productId, { qty, batch }] of required) {
+    const product = await Product.findOne({ _id: productId, store: store._id })
+      .select('currentStock costPrice lastPurchasePrice')
+      .session(session)
+      .lean();
+    if (!product) continue;
+
+    const available = Math.max(0, Number(product.currentStock) || 0);
+    const shortfall = Math.round((qty - available) * 1000) / 1000;
+    if (shortfall <= 0) continue;
+
+    await adjustProductStock(
+      {
+        productId,
+        date: new Date(),
+        transactionType: StockTransactionType.NEW_PURCHASE,
+        quantity: shortfall,
+        rate: Number(product.costPrice || product.lastPurchasePrice || 0),
+        saleId: invoice._id,
+        remarks: `Auto added for voice/image bill ${invoice.invoiceNumber}`,
+        ...(batch ? { adjustBatch: true, batchId: batch } : {}),
+      },
+      session
+    );
+  }
+};
 
 export const createInvoice = async (data) => {
   const { items = [] } = data;
@@ -42,8 +85,7 @@ export const createInvoice = async (data) => {
     });
   }
 
-  // The user confirmed "make the stock negative" on a voice / image bill.
-  // Manual billing can never use this, so its stock check stays as before.
+  // The user confirmed "add the short quantity" on a voice / image bill.
   const allowNegativeStock =
     (data.allowNegativeStock === true || data.allowNegativeStock === 'true') &&
     NEGATIVE_STOCK_SOURCES.includes(data.billingSource);
@@ -71,7 +113,6 @@ export const createInvoice = async (data) => {
       });
     }
 
-    // ✅ Stock check (skipped only when the user confirmed negative stock on a voice / image bill)
     if (!allowNegativeStock) {
       await assertSufficientStock({
         storeId: data.store,
@@ -97,7 +138,7 @@ export const createInvoice = async (data) => {
       session
     );
 
-    // allowNegativeStock / billingSource are not invoice fields, keep them out of the document
+    // allowNegativeStock / billingSource are not invoice fields
     const { allowNegativeStock: _a, billingSource: _b, ...invoiceData } = data;
 
     const invoiceDoc = {
@@ -164,6 +205,11 @@ export const createInvoice = async (data) => {
       },
       session
     );
+
+    // ✅ first NEW_PURCHASE for the short quantity, then SALE
+    if (allowNegativeStock) {
+      await addShortStockAsNewPurchase(invoice, store, session);
+    }
 
     await createupdateStockAfterSale(invoice, session, { allowNegativeStock });
     await allocateBatchesForSale(invoice, session);

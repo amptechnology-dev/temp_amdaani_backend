@@ -859,3 +859,74 @@ export const updateSubscriptionFeaturesByAdmin = async (subscriptionId, features
 
   return serializeAdminSub(subscription.toObject());
 };
+
+// ======================================================================
+// SUPER ADMIN: plan-er feature change existing subscriber-der e apply
+// ======================================================================
+export const applyPlanFeaturesToSubscribers = async (planId, features = {}) => {
+  if (!mongoose.Types.ObjectId.isValid(planId)) throw new ApiError(400, 'Invalid plan id');
+  if (!features || typeof features !== 'object' || Array.isArray(features)) {
+    throw new ApiError(400, 'enabledFeatures is required');
+  }
+
+  const plan = await Plan.findById(planId).lean();
+  if (!plan) throw new ApiError(404, 'Plan not found');
+
+  // sudhu valid key + boolean
+  const changes = {};
+  for (const key of ADMIN_FEATURE_KEYS) {
+    if (typeof features[key] === 'boolean') changes[key] = features[key];
+  }
+  if (!Object.keys(changes).length) throw new ApiError(400, 'No valid feature change found');
+
+  if (changes.batchTracking && changes.batchNumberTracking) {
+    throw new ApiError(400, 'Barcode tracking and batch number tracking cannot be ON together');
+  }
+
+  // ekta ON hole onnota OFF
+  if (changes.batchTracking === true && changes.batchNumberTracking === undefined) {
+    changes.batchNumberTracking = false;
+  }
+  if (changes.batchNumberTracking === true && changes.batchTracking === undefined) {
+    changes.batchTracking = false;
+  }
+
+  const subs = await Subscription.find({
+    plan: planId,
+    $or: [{ status: 'active', endDate: { $gte: new Date() } }, { status: 'upcoming' }],
+  });
+
+  let updated = 0;
+  let settingsEnabled = 0;
+  const failed = [];
+
+  for (const sub of subs) {
+    try {
+      const gained = [];
+
+      for (const [key, value] of Object.entries(changes)) {
+        // sub-e age theke explicit true thakle notun kore pawa noy
+        if (value && sub.enabledFeatures?.[key] !== true) gained.push(key);
+        sub.set(`enabledFeatures.${key}`, value);
+      }
+      await sub.save();
+      updated += 1;
+
+      // active hole store settings o ON hobe. upcoming hole active howar somoy sync hobe
+      if (sub.status === 'active' && gained.length) {
+        await enableTopUpSettings(sub.store, gained);
+        settingsEnabled += 1;
+      }
+    } catch (err) {
+      logger.error({ subscriptionId: String(sub._id), msg: err.message }, 'admin: apply plan features failed');
+      failed.push(String(sub._id));
+    }
+  }
+
+  logger.info(
+    { planId: String(planId), changes, matched: subs.length, updated, failed: failed.length },
+    'admin: plan features applied to subscribers'
+  );
+
+  return { matched: subs.length, updated, settingsEnabled, failed };
+};

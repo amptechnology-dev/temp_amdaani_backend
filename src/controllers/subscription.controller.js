@@ -136,3 +136,11 @@ export const updateSubscriptionFeaturesByAdmin = expressAsyncHandler(async (req,
   );
   return new ApiResponse(200, data, 'Subscription features updated successfully!').send(res);
 });
+
+export const applyPlanFeaturesToSubscribers = expressAsyncHandler(async (req, res) => {
+  const data = await subscriptionService.applyPlanFeaturesToSubscribers(
+    req.params.planId,
+    req.body.enabledFeatures
+  );
+  return new ApiResponse(200, data, 'Plan features applied to subscribers successfully!').send(res);
+});

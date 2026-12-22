@@ -33,7 +33,7 @@ const nextInvoiceNumber = async (store) => {
 // All numbers in stockIssues are in the product's own unit.
 // With stock management OFF nothing is checked.
 // ======================================================================
-const ADD_STOCK_ASK = 'Do you want to add the short quantity to stock and continue?';
+const ADD_STOCK_ASK = 'Stock will go negative. Do you want to continue?';
 
 const applyStockLimits = (store, lines) => {
   if (!store.settings?.stockManagement) return { lines, issues: [], warnings: [] };
@@ -66,7 +66,7 @@ const applyStockLimits = (store, lines) => {
     const shortfall = round3(need - available);
 
     const message = line.isNew
-      ? `New product "${p.name}" quantity ${need} ${pUnit} is not in stock. ${ADD_STOCK_ASK}`
+      ? `New product "${p.name}" has no stock (needed ${need} ${pUnit}). ${ADD_STOCK_ASK}`
       : `Only ${available} ${pUnit} of "${p.name}" is in stock, but you want ${need} ${pUnit} (${shortfall} ${pUnit} short). ${ADD_STOCK_ASK}`;
 
     issues.push({

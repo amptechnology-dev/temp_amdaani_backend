@@ -1,8 +1,6 @@
 import { Router } from 'express';
 import * as subscriptionController from '../controllers/subscription.controller.js';
-// import validate from '../middlewares/validate.middleware.js';
-// import * as subscriptionSchema from '../validations/subscription.validation.js';
-import { authenticate } from '../middlewares/auth.middleware.js';
+import { authenticate, authorizeRoles } from '../middlewares/auth.middleware.js';
 
 const router = Router();
 
@@ -17,12 +15,16 @@ router.route('/get-last-subscription').get(subscriptionController.getLastSubscri
 router.route('/get-payments').get(subscriptionController.getPayments);
 router.route('/get-upcoming-subscriptions').get(subscriptionController.getUpcomingSubscriptions);
 router.route('/subscription-history').get(subscriptionController.getSubscriptionHistory);
-router.route('/user-subscription/:userId').get(subscriptionController.getUserSubscriptionDetails);
 
-// router
-//   .route('/id/:id')
-//   .get(subscriptionController.getSubscriptionById)
-//   .put(validate(subscriptionSchema.updateSubscription), subscriptionController.updateSubscription)
-//   .delete(subscriptionController.deleteSubscription);
+// super-admin only
+router
+  .route('/user-subscription/:userId')
+  .get(authorizeRoles('super-admin'), subscriptionController.getUserSubscriptionDetails);
+router
+  .route('/admin/store-subscriptions')
+  .get(authorizeRoles('super-admin'), subscriptionController.getAdminStoreSubscriptions);
+router
+  .route('/admin/:subscriptionId/features')
+  .patch(authorizeRoles('super-admin'), subscriptionController.updateSubscriptionFeaturesByAdmin);
 
 export default router;

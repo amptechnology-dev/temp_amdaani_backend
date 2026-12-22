@@ -714,3 +714,148 @@ export const storeHasFeature = async (storeId, featureKey) => {
   if (!sub) return false;
   return Boolean(sub.enabledFeatures?.[featureKey] ?? sub.plan?.enabledFeatures?.[featureKey] ?? false);
 };
+
+// ======================================================================
+// SUPER ADMIN: store-wise subscription + feature management
+// ======================================================================
+const ADMIN_FEATURE_KEYS = [
+  'manageStaff',
+  'stockManagement',
+  'orders',
+  'reports',
+  'purchaseManagement',
+  'batchTracking',
+  'batchNumberTracking',
+];
+
+const escapeRegexAdmin = (str = '') => String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// subscription e value thakle seta, na thakle plan er value
+const resolveFeatures = (sub) =>
+  Object.fromEntries(
+    ADMIN_FEATURE_KEYS.map((key) => [key, Boolean(sub.enabledFeatures?.[key] ?? sub.plan?.enabledFeatures?.[key])])
+  );
+
+const serializeAdminSub = (sub) => ({
+  _id: sub._id,
+  planName: sub.planName || sub.plan?.name || 'Unknown plan',
+  planType: sub.plan?.planType || 'regular',
+  price: sub.price,
+  durationDays: sub.durationDays,
+  status: sub.status,
+  startDate: sub.startDate,
+  endDate: sub.endDate,
+  invoiceLimit: sub.baseUsageLimits?.unlimited ? 'Unlimited' : sub.baseUsageLimits?.invoices || 0,
+  topUpCount: sub.topUps?.length || 0,
+  features: resolveFeatures(sub),
+});
+
+export const getAdminStoreSubscriptions = async ({ search = '', page = 1, limit = 20 } = {}) => {
+  const p = Math.max(1, Number(page) || 1);
+  const l = Math.min(100, Math.max(1, Number(limit) || 20));
+  const now = new Date();
+
+  const filter = {
+    $or: [{ status: 'active', endDate: { $gte: now } }, { status: 'upcoming' }],
+  };
+
+  const q = String(search || '').trim().slice(0, 50);
+  if (q) {
+    const regex = new RegExp(escapeRegexAdmin(q), 'i');
+    const stores = await Store.find({ $or: [{ name: regex }, { contactNo: regex }, { email: regex }] })
+      .select('_id')
+      .lean();
+    filter.store = { $in: stores.map((s) => s._id) };
+  }
+
+  const subs = await Subscription.find(filter)
+    .populate('store', 'name type contactNo email isActive userId address')
+    .populate('plan', 'name planType price enabledFeatures')
+    .sort({ price: -1, createdAt: -1 })
+    .lean();
+
+  // store wise group
+  const byStore = new Map();
+  for (const sub of subs) {
+    if (!sub.store?._id) continue; // store delete hoye gele skip
+    const key = String(sub.store._id);
+
+    if (!byStore.has(key)) byStore.set(key, { store: sub.store, current: null, upcoming: [] });
+    const row = byStore.get(key);
+
+    if (sub.status === 'active') {
+      // price desc sort kora, tai prothom active ta-i current (syncStorePlanSettings er moto)
+      if (!row.current) row.current = serializeAdminSub(sub);
+    } else {
+      row.upcoming.push(serializeAdminSub(sub));
+    }
+  }
+
+  const rows = Array.from(byStore.values()).map((row) => ({
+    ...row,
+    upcoming: row.upcoming.sort((a, b) => new Date(a.startDate) - new Date(b.startDate)),
+  }));
+
+  rows.sort((a, b) => String(a.store.name || '').localeCompare(String(b.store.name || '')));
+
+  const totalDocs = rows.length;
+  return {
+    docs: rows.slice((p - 1) * l, p * l),
+    totalDocs,
+    page: p,
+    limit: l,
+    totalPages: Math.max(1, Math.ceil(totalDocs / l)),
+  };
+};
+
+export const updateSubscriptionFeaturesByAdmin = async (subscriptionId, features = {}) => {
+  if (!mongoose.Types.ObjectId.isValid(subscriptionId)) {
+    throw new ApiError(400, 'Invalid subscription id');
+  }
+  if (!features || typeof features !== 'object' || Array.isArray(features)) {
+    throw new ApiError(400, 'enabledFeatures is required');
+  }
+
+  const subscription = await Subscription.findById(subscriptionId).populate('plan');
+  if (!subscription) throw new ApiError(404, 'Subscription not found');
+
+  if (!['active', 'upcoming'].includes(subscription.status)) {
+    throw new ApiError(400, 'Only active or upcoming subscriptions can be changed');
+  }
+  if (subscription.status === 'active' && new Date(subscription.endDate) < new Date()) {
+    throw new ApiError(400, 'This subscription has already expired');
+  }
+
+  // sudhu valid key + boolean value
+  const changes = {};
+  for (const key of ADMIN_FEATURE_KEYS) {
+    if (typeof features[key] === 'boolean') changes[key] = features[key];
+  }
+  if (!Object.keys(changes).length) throw new ApiError(400, 'No valid feature change found');
+
+  const before = resolveFeatures(subscription);
+  const after = { ...before, ...changes };
+
+  if (after.batchTracking && after.batchNumberTracking) {
+    throw new ApiError(400, 'Barcode tracking and batch number tracking cannot be ON together');
+  }
+
+  const gained = [];
+  for (const [key, value] of Object.entries(changes)) {
+    subscription.set(`enabledFeatures.${key}`, value);
+    if (value && !before[key]) gained.push(key);
+  }
+  await subscription.save();
+
+  // active hole store settings o ON hobe. upcoming hole plan active howar somoy sync hobe
+  if (subscription.status === 'active' && gained.length) {
+    await enableTopUpSettings(subscription.store, gained);
+  }
+
+  logger.info(
+    { subscriptionId: String(subscriptionId), storeId: String(subscription.store), changes },
+    'admin: subscription features updated'
+  );
+
+  return serializeAdminSub(subscription.toObject());
+};

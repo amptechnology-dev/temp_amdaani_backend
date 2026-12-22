@@ -887,22 +887,26 @@ export const reverseStockAfterSale = async (sale, session = null) => {
   const { items = [], date, _id: saleId } = sale;
   if (!items.length) return;
 
-  // stock management OFF -> stock was never touched by this sale, so nothing to give back
-  const storeId = sale.store?._id ?? sale.store;
-  if (!(await isStockManagementOn(storeId, session))) return;
+  // Only give stock back if this sale really deducted it earlier.
+  // (Old invoices made while stock management was OFF have no SALE
+  // transaction, so they must not add phantom stock. This also stops
+  // double reversal on a cancelled invoice.)
+  const deducted = await StockTransaction.exists({
+    saleId,
+    transactionType: StockTransactionType.SALE,
+  }).session(session);
+  if (!deducted) return;
 
-  console.log('reverse sale => ', items);
-
-  // ✅ Delete old stock transactions tied to this sale
+  // Delete old SALE stock transactions tied to this sale
   await StockTransaction.deleteMany(
     {
       saleId,
-      transactionType: StockTransactionType.SALE, // only delete SALE txns, not prior reversals
+      transactionType: StockTransactionType.SALE, // only SALE txns, not prior reversals
     },
     { session }
   );
 
-  // ✅ Give the stock back for each item
+  // Give the stock back for each item
   for (const item of items) {
     // inline items (no linked product) never touched stock
     if (!item.product) continue;
@@ -922,43 +926,13 @@ export const reverseStockAfterSale = async (sale, session = null) => {
   }
 };
 
-// export const updateStockAfterSale = async (sale, session = null) => {
-//   const { items = [], store } = sale;
-//   if (!items.length) return;
-
-//   // ✅ Skip stock update entirely if store has stock management disabled
-//   const storeSettings = sale.settings || {};
-//   if (!storeSettings.stockManagement) return;
-
-//   for (const item of items) {
-//     // ✅ Skip items with no linked product (inline-only items)
-//     if (!item.product) continue;
-
-//     await adjustProductStock(
-//       {
-//         productId: item.product,
-//         date: sale.invoiceDate || new Date(),
-//         transactionType: StockTransactionType.SALE,
-//         quantity: -item.quantity,
-//         // ✅ Do NOT pass rate/salePrice/sellingPrice — prevents price update on Product table
-//         saleId: sale._id,
-//         remarks: `Sale deducted for ${item.quantity} units`,
-//       },
-//       session
-//     );
-//   }
-// };
-
 export const createupdateStockAfterSale = async (sale, session = null, { allowNegativeStock = false } = {}) => {
   const { items = [] } = sale;
   if (!items.length) return;
 
-  // ✅ Stock management OFF -> stock is not touched at all, so it can never go negative
-  const storeId = sale.store?._id ?? sale.store;
-  if (!(await isStockManagementOn(storeId, session))) return;
-
-  console.log('update stock sale ===> ', JSON.stringify(items));
-
+  // Stock is always deducted now, even when stock management is OFF.
+  // adjustProductStockForSale only blocks negative stock when management is ON
+  // (and skipStockCheck is false), so OFF stores can go negative freely.
   for (const item of items) {
     // item.product may be a populated Mongoose document, extract _id safely
     const productId = item.product?._id ?? item.product;
@@ -976,7 +950,7 @@ export const createupdateStockAfterSale = async (sale, session = null, { allowNe
         rate: item.sellingPrice ?? item.rate ?? item.price ?? 0,
         saleId: sale._id,
         remarks: `Sale deducted for ${quantity} units`,
-        // voice / image bill where the user said "yes, make the stock negative"
+        // voice / image bill where the user said "yes, continue with negative stock"
         skipStockCheck: allowNegativeStock,
       },
       session
@@ -987,13 +961,6 @@ export const createupdateStockAfterSale = async (sale, session = null, { allowNe
 export const updateStockAfterSale = async (sale, session = null) => {
   const { items = [] } = sale;
   if (!items.length) return;
-
-  // ✅ Stock management OFF -> stock is not touched at all, so it can never go negative
-  // (edit payload may not carry the store, so fall back to the saved invoice)
-  const storeId = sale.store ?? (await Invoice.findById(sale._id).select('store').session(session).lean())?.store;
-  if (!(await isStockManagementOn(storeId, session))) return;
-
-  console.log('update stock sale ===> ', JSON.stringify(items));
 
   for (const item of items) {
     // item.product may be a populated Mongoose document, extract _id safely
@@ -1008,7 +975,7 @@ export const updateStockAfterSale = async (sale, session = null) => {
         productId,
         date: sale.invoiceDate || new Date(),
         transactionType: StockTransactionType.SALE,
-        quantity: -quantity, // negative = OUT
+        quantity: -quantity,
         rate: item.sellingPrice ?? item.rate ?? item.price ?? 0,
         saleId: sale._id,
         remarks: `Sale deducted for ${quantity} units`,

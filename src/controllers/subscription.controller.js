@@ -119,3 +119,20 @@ export const getUserSubscriptionDetails = expressAsyncHandler(async (req, res) =
 
   return new ApiResponse(200, data, 'User subscription details fetched successfully!').send(res);
 });
+
+export const getAdminStoreSubscriptions = expressAsyncHandler(async (req, res) => {
+  const data = await subscriptionService.getAdminStoreSubscriptions({
+    search: req.query.search,
+    page: req.query.page,
+    limit: req.query.limit,
+  });
+  return new ApiResponse(200, data, 'Store subscriptions fetched successfully!').send(res);
+});
+
+export const updateSubscriptionFeaturesByAdmin = expressAsyncHandler(async (req, res) => {
+  const data = await subscriptionService.updateSubscriptionFeaturesByAdmin(
+    req.params.subscriptionId,
+    req.body.enabledFeatures
+  );
+  return new ApiResponse(200, data, 'Subscription features updated successfully!').send(res);
+});

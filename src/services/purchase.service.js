@@ -209,13 +209,12 @@ export const updatePurchase = async (purchaseId, data) => {
 
       console.log('=> existingPurchase:', JSON.stringify(existingPurchase));
 
-      // Comment out old logic because of bug fixing
-      await reverseStockAfterPurchase(data, session);
-      // await reverseStockAfterPurchase(existingPurchase, session);
+      // Reverse using the saved purchase, before it is overwritten
+      await reverseStockAfterPurchase(existingPurchase, session);
 
       Object.assign(existingPurchase, purchasePayload);
       await existingPurchase.save({ session });
-      await updateStockAfterPurchase(data, session);
+      await updateStockAfterPurchase(existingPurchase, session);
 
       await applyBatchesForPurchase(existingPurchase, session);
 
@@ -273,35 +272,19 @@ export const reverseStockAfterPurchase = async (purchase, session = null) => {
   const { items = [], date, _id: purchaseId } = purchase;
   if (!items.length) return;
 
-  console.log('reves => ', items);
-
-  // ✅ Delete old stock transactions tied to this purchase
   await StockTransaction.deleteMany({ purchaseId, transactionType: StockTransactionType.PURCHASE }, { session });
 
-  // ✅ Reverse each item by applying negative quantity
   for (const item of items) {
     await forRemoveadjustProductStock(
       {
         productId: item.product,
         date: date || new Date(),
         transactionType: StockTransactionType.PURCHASE_REVERSE,
-        quantity: item.previousQuantity <= item.quantity ? -item.previousQuantity : -item.previousQuantity, // 👈 negative to subtract stock
+        quantity: -Number(item.quantity || 0),
         rate: item.rate,
-        mrp: item.mrp,
         batchId: item.batch,
         purchaseId,
-        purchasePrice: item.rate,
         remarks: `Purchase reversed for ${item.quantity} units`,
-        salePrice: item.sellingPrice,
-        //sellingDiscount: item.sellingDiscount,
-        discountPrice: item.discountPrice,
-        discountType: item.discountType,
-        discountPercentage: item.discountPercentage,
-        purchaseDiscount: item.purchaseDiscount,
-        purchaseDiscountType: item.purchaseDiscountType,
-        purchaseDiscountPercentage: item.purchaseDiscountPercentage,
-        isTaxInclusive: item.isTaxInclusive,
-        isPurchaseTaxInclusive: item.isPurchaseTaxInclusive,
       },
       session
     );

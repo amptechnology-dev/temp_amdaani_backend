@@ -10,6 +10,7 @@ export const createProductSchema = {
       .required('Product name is required')
       .trim()
       .max(255, 'Product name must be at most 255 characters'),
+    type: yup.string().oneOf(['product', 'service'], 'Invalid item type').default('product'),
     slug: yup.string().trim().max(255),
     category: yup
       .string()
@@ -84,6 +85,7 @@ export const updateProductSchema = {
     .object()
     .shape({
       name: yup.string().trim().max(255),
+      type: yup.string().oneOf(['product', 'service'], 'Invalid item type'),
       slug: yup.string().trim().max(255),
       category: yup
         .string()

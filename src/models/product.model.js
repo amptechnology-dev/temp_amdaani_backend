@@ -28,6 +28,7 @@ const productSchema = new mongoose.Schema(
     store: { type: mongoose.SchemaTypes.ObjectId, ref: 'Store', required: true },
     userId: { type: mongoose.SchemaTypes.ObjectId, ref: 'User' },
     name: { type: String, required: true, trim: true },
+    type: { type: String, enum: ['product', 'service'], default: 'product' },
     slug: String,
     category: { type: mongoose.SchemaTypes.ObjectId, ref: 'Category' },
     brand: String,

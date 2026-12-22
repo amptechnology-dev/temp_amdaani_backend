@@ -184,23 +184,32 @@ export const applyBatchesForPurchase = async (purchase, session = null) => {
   const mode = await getBatchMode(purchase.store, session);
   if (!mode.batch) return;
 
+  const services = await Product.find({
+    _id: { $in: (purchase.items || []).map((i) => i.product).filter(Boolean) },
+    type: 'service',
+  })
+    .select('_id')
+    .session(session)
+    .lean();
+  const serviceIds = new Set(services.map((p) => String(p._id)));
+
   let batchNoAssigned = false;
 
   for (const item of purchase.items || []) {
     const qty = Number(item.quantity || 0);
-    if (!item.product || qty <= 0) continue;
+    if (!item.product || qty <= 0 || serviceIds.has(String(item.product))) continue;
 
-    // Barcode শুধু Barcode mode-এ কাজ করে
     const barcode = mode.barcode ? clean(item.barcode) : '';
     const mfgDate = item.mfgDate || null;
     const expiryDate = item.expiryDate || null;
     assertValidDates(mfgDate, expiryDate, item.name);
 
-    const batchNo = clean(item.batchNo) || (item.barcodeAsBatch && barcode ? barcode : '');
-    if (!batchNo) throw batchNoRequired(item.name);
+    let batchNo = clean(item.batchNo) || (item.barcodeAsBatch && barcode ? barcode : '');
+    if (!batchNo) batchNo = await generateBatchNo(purchase.store, item.product, session);
     assertBatchNoFormat(batchNo, item.name);
+
     if (clean(item.batchNo) !== batchNo) {
-      item.batchNo = batchNo; // purchase-এ save থাকবে, যাতে edit/cancel-এ reverse হয়
+      item.batchNo = batchNo; // saved on the purchase so edit/cancel can reverse it
       batchNoAssigned = true;
     }
 
@@ -213,11 +222,9 @@ export const applyBatchesForPurchase = async (purchase, session = null) => {
       );
     }
 
-    const existing = await ProductBatch.findOne({
-      store: purchase.store,
-      product: item.product,
-      batchNo,
-    }).session(session);
+    const existing = await ProductBatch.findOne({ store: purchase.store, product: item.product, batchNo }).session(
+      session
+    );
 
     if (!existing) {
       await ProductBatch.create(
@@ -238,7 +245,6 @@ export const applyBatchesForPurchase = async (purchase, session = null) => {
       continue;
     }
 
-    // same batch no = same lot → stock থাকতে expiry মিলতে হবে
     if (existing.quantity > 0 && expiryDate && existing.expiryDate && ymd(existing.expiryDate) !== ymd(expiryDate)) {
       throw new ApiError(400, 'Batch expiry mismatch', [
         {
@@ -444,8 +450,8 @@ export const addStockToNewBatch = async (
     ]);
   }
 
-  const batchNo = clean(typedBatchNo) || (barcodeGenerated && code ? code : '');
-  if (!batchNo) throw batchNoRequired('Item');
+  let batchNo = clean(typedBatchNo) || (barcodeGenerated && code ? code : '');
+  if (!batchNo) batchNo = await generateBatchNo(store, product, session);
   assertBatchNoFormat(batchNo);
 
   const exists = await ProductBatch.exists({ store, product, batchNo }).session(session);
@@ -480,9 +486,7 @@ export const addStockToNewBatch = async (
 // one-time: existing stock → OPENING batch (called when the setting is turned ON)
 // Setting ON করার সময়: যে product-এর stock আছে কিন্তু কোনো batch নেই, তার stock → Opening batch (auto batch no)
 export const bootstrapBatches = async (storeId) => {
-  const products = await Product.find({ store: storeId, currentStock: { $gt: 0 } })
-    .select('_id costPrice currentStock')
-    .lean();
+  const products = await Product.find({ store: storeId, currentStock: { $gt: 0 }, type: { $ne: 'service' } });
   let created = 0;
   for (const p of products) {
     if (await ProductBatch.exists({ store: storeId, product: p._id })) continue;

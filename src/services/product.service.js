@@ -18,7 +18,7 @@ import {
   adjustBatchQuantity,
   addStockToNewBatch,
   isBatchTrackingOn,
-  batchNoRequired,
+  generateBatchNo,
   assertBatchNoFormat,
 } from './batch.service.js';
 
@@ -41,46 +41,49 @@ export const createProduct = async (data, session = null) => {
     const currentFY = store.currentFinancialYear;
     if (!currentFY) throw new Error('Current financial year not found');
 
+    // Services never have opening stock, barcode or batch
+    const isService = productData.type === 'service';
     const barcodeOn = !!store.settings?.batchTracking;
-    const batchOn = barcodeOn || !!store.settings?.batchNumberTracking;
-    const code = String(barcode || '').trim();
-    const qty = Number(openingStock) || 0;
+    const batchOn = !isService && (!!store.settings?.batchTracking || !!store.settings?.batchNumberTracking);
 
-    // ✅ Manual batch no (type / generate). Fallback: generated barcode
-    const finalBatchNo = String(batchNo || '').trim() || (barcodeOn && barcodeGenerated && code ? code : '');
+    const code = String(barcode || '').trim();
+    const qty = isService ? 0 : Number(openingStock) || 0;
+    const stockValue = isService ? 0 : Number(value) || 0;
+
+    let finalBatchNo = String(batchNo || '').trim() || (barcodeOn && barcodeGenerated && code ? code : '');
 
     if (batchOn) {
       assertValidDates(mfgDate, expiryDate, productData.name);
-      // opening stock dile batch no lagbei (product save er AGE check)
-      if (qty > 0 && !finalBatchNo) throw batchNoRequired(productData.name);
+      // Auto-generate when there is opening stock but no batch number
+      if (qty > 0 && !finalBatchNo) finalBatchNo = await generateBatchNo(store._id, null, session);
       assertBatchNoFormat(finalBatchNo, productData.name);
     }
+
     if (barcodeOn && code) {
       await assertBarcodesFree(store._id, [code], null, session);
       productData.barcodes = [code];
     }
 
-    productData.financialYearStocks = [{ financialYear: currentFY, stock: qty, value: Number(value) || 0 }];
+    productData.financialYearStocks = [{ financialYear: currentFY, stock: qty, value: stockValue }];
     productData.currentStock = qty;
 
     const product = new Product(productData);
     const saveData = await product.save(session ? { session } : undefined);
 
-    const safeTotalAmount = Number((Number(value) || 0 * Math.abs(qty)).toFixed(2));
+    if (!isService) {
+      const stockTransaction = new StockTransaction({
+        product: saveData._id,
+        store: product.store,
+        date: product.createdAt,
+        transactionType: StockTransactionType.OPENINGSTOCK,
+        quantity: qty,
+        direction: 'IN',
+        rate: stockValue,
+        totalAmount: Number(stockValue.toFixed(2)),
+      });
+      await stockTransaction.save({ session });
+    }
 
-    const stockTransaction = new StockTransaction({
-      product: saveData._id,
-      store: product.store,
-      date: product.createdAt,
-      transactionType: StockTransactionType.OPENINGSTOCK,
-      quantity: qty,
-      direction: 'IN',
-      rate: Number(value) || 0,
-      totalAmount: safeTotalAmount,
-    });
-    await stockTransaction.save({ session });
-
-    // ✅ Batch no thaklei batch save hobe (opening stock 0 holeo, qty 0 batch)
     if (batchOn && finalBatchNo) {
       await upsertOpeningBatch(
         {
@@ -90,7 +93,7 @@ export const createProduct = async (data, session = null) => {
           mfgDate,
           expiryDate,
           quantityDelta: qty,
-          rate: qty > 0 ? (Number(value) || 0) / qty : 0,
+          rate: qty > 0 ? stockValue / qty : 0,
         },
         session
       );
@@ -203,14 +206,15 @@ export const updateProductById = async (id, data, session = null) => {
   const currentFY = store.currentFinancialYear;
   if (!currentFY) throw new Error('Current financial year not found');
 
+  const isService = (updateData.type || product.type) === 'service';
   const barcodeOn = !!store.settings?.batchTracking;
-  const batchOn = barcodeOn || !!store.settings?.batchNumberTracking;
+  const batchOn = !isService && (!!store.settings?.batchTracking || !!store.settings?.batchNumberTracking);
 
   const fyIndex = product.financialYearStocks.findIndex((fy) => fy.financialYear === currentFY);
   const previousOpeningStock = fyIndex > -1 ? Number(product.financialYearStocks[fyIndex].stock) || 0 : 0;
   const previousValue = fyIndex > -1 ? Number(product.financialYearStocks[fyIndex].value) || 0 : 0;
 
-  const isStockUpdate = openingStock !== undefined || value !== undefined;
+  const isStockUpdate = !isService && (openingStock !== undefined || value !== undefined);
   const newOpeningStock = openingStock !== undefined ? Number(openingStock) || 0 : previousOpeningStock;
   const newValue = value !== undefined ? Number(value) || 0 : previousValue;
   const diff = isStockUpdate ? newOpeningStock - previousOpeningStock : 0;
@@ -222,7 +226,6 @@ export const updateProductById = async (id, data, session = null) => {
   let newBarcodeAsBatch = false;
 
   try {
-    // primary barcode বদল (শুধু Barcode mode)
     const code = String(barcode || '').trim();
     if (barcodeOn && code && product.barcodes?.[0] !== code) {
       await assertBarcodesFree(store._id, [code], product._id, session);
@@ -230,20 +233,18 @@ export const updateProductById = async (id, data, session = null) => {
       newBarcodeAsBatch = Boolean(barcodeGenerated);
     }
 
-    // ✅ Manual batch no (type / generate). Fallback: generated barcode
-    const typedBatchNo = String(batchNo || '').trim();
-    const finalBatchNo = typedBatchNo || (newBarcodeAsBatch ? code : '');
-    if (batchOn) assertBatchNoFormat(finalBatchNo, product.name);
+    let finalBatchNo = String(batchNo || '').trim() || (newBarcodeAsBatch ? code : '');
 
-    // Opening stock barano hocche, kintu opening batch nei ar batch no-o deya nei → error (save er AGE)
+    // Auto-generate only when stock is added and no opening batch exists yet
     if (batchOn && diff > 0 && !finalBatchNo) {
       const hasOpening = await ProductBatch.exists({
         store: store._id,
         product: product._id,
         isOpening: true,
       }).session(session);
-      if (!hasOpening) throw batchNoRequired(product.name);
+      if (!hasOpening) finalBatchNo = await generateBatchNo(store._id, product._id, session);
     }
+    if (batchOn) assertBatchNoFormat(finalBatchNo, product.name);
 
     if (isStockUpdate) {
       product.currentStock = (Number(product.currentStock) || 0) + diff;
@@ -263,7 +264,6 @@ export const updateProductById = async (id, data, session = null) => {
         { product: saved._id, transactionType: StockTransactionType.OPENINGSTOCK },
         { session }
       );
-      const safeTotalAmount = Number((newValue * Math.abs(newOpeningStock)).toFixed(2));
       const stockTransaction = new StockTransaction({
         product: saved._id,
         store: product.store,
@@ -272,12 +272,11 @@ export const updateProductById = async (id, data, session = null) => {
         quantity: newOpeningStock,
         direction: 'IN',
         rate: newValue,
-        totalAmount: safeTotalAmount,
+        totalAmount: Number((newValue * Math.abs(newOpeningStock)).toFixed(2)),
       });
       await stockTransaction.save({ session });
     }
 
-    // Opening batch sync। Opening stock না থাকলে upsertOpeningBatch নিজেই কিছু বানায় না
     if (batchOn && (diff !== 0 || finalBatchNo || mfgDate !== undefined || expiryDate !== undefined)) {
       assertValidDates(mfgDate, expiryDate, saved.name);
       await upsertOpeningBatch(
@@ -416,31 +415,17 @@ const adjustProductStockForSale = async (data, session = null) => {
     productId,
     date = new Date(),
     transactionType = StockTransactionType.SALE,
-
     quantity,
     rate = 0,
-
     saleId = null,
     purchaseId = null,
-
     remarks = '',
-
-    // true -> stock may go below 0 (only for confirmed voice / image bills)
     skipStockCheck = false,
   } = data;
 
-  // ==========================
-  // FIND PRODUCT
-  // ==========================
   const product = await Product.findById(productId).session(session);
+  if (!product) throw new ApiError(404, `Product not found: ${productId}`);
 
-  if (!product) {
-    throw new ApiError(404, `Product not found: ${productId}`);
-  }
-
-  // ==========================
-  // SAFE NUMERIC PARSING
-  // ==========================
   const safeRate = Number(rate ?? 0);
   const safeQuantity = Number(quantity ?? 0);
   const safeTotalAmount = Number((safeRate * Math.abs(safeQuantity)).toFixed(2));
@@ -449,16 +434,15 @@ const adjustProductStockForSale = async (data, session = null) => {
     throw new Error(`Invalid numeric values for product ${productId}`);
   }
 
-  // ==========================
-  // ATOMIC STOCK UPDATE
-  // negative quantity = OUT (sale e stock kome)
-  // ==========================
-  const mustCheckStock = safeQuantity < 0 && !skipStockCheck && (await isStockManagementOn(product.store, session));
+  // Services may go negative even when stock management is ON
+  const mustCheckStock =
+    safeQuantity < 0 &&
+    !skipStockCheck &&
+    product.type !== 'service' &&
+    (await isStockManagementOn(product.store, session));
 
   const filter = { _id: product._id };
-  if (mustCheckStock) {
-    filter.currentStock = { $gte: Math.abs(safeQuantity) };
-  }
+  if (mustCheckStock) filter.currentStock = { $gte: Math.abs(safeQuantity) };
 
   const updatedProduct = await Product.findOneAndUpdate(
     filter,
@@ -476,9 +460,6 @@ const adjustProductStockForSale = async (data, session = null) => {
     ]);
   }
 
-  // ==========================
-  // CREATE STOCK TRANSACTION
-  // ==========================
   const stockTransaction = new StockTransaction({
     product: productId,
     store: product.store,
@@ -532,51 +513,33 @@ export const adjustProductStock = async (data, session = null) => {
     productId,
     date = new Date(),
     transactionType,
-
     quantity,
     rate = 0,
-
     batchId = null,
     purchaseId = null,
     saleId = null,
-
     purchasePrice,
-
     purchaseDiscount,
     purchaseDiscountType,
     purchaseDiscountPercentage,
     mrp,
-
     remarks = '',
-
     hsn,
     isPurchaseTaxInclusive,
     gstRate,
-
-    // true dile stock minus check skip hobe (special case er jonno)
     skipStockCheck = false,
   } = data;
 
   const qty = Number(quantity);
-  if (!Number.isFinite(qty)) {
-    throw new ApiError(400, 'Invalid quantity');
-  }
+  if (!Number.isFinite(qty)) throw new ApiError(400, 'Invalid quantity');
 
-  // ==========================
-  // FIND PRODUCT
-  // ==========================
   const product = await Product.findById(productId).session(session);
+  if (!product) throw new ApiError(404, 'Product not found');
 
-  if (!product) {
-    throw new ApiError(404, 'Product not found');
-  }
+  const isService = product.type === 'service';
 
-  // ==========================
-  // PURCHASE-SIDE PRODUCT INFO ONLY
-  // Sale-side fields kokhono touch kora hobe na.
-  // ==========================
+  // Purchase-side fields only
   const setFields = {};
-
   if (purchasePrice !== undefined) setFields.costPrice = purchasePrice;
   if (mrp !== undefined) setFields.mrp = mrp;
   if (purchaseDiscount !== undefined) setFields.purchaseDiscount = purchaseDiscount;
@@ -586,21 +549,14 @@ export const adjustProductStock = async (data, session = null) => {
   if (isPurchaseTaxInclusive !== undefined) setFields.isPurchaseTaxInclusive = isPurchaseTaxInclusive;
   if (gstRate !== undefined) setFields.purchaseGstRate = gstRate;
 
-  // ==========================
-  // ATOMIC STOCK UPDATE
-  // OUT + stockManagement ON hole currentStock >= required condition thakbe
-  // ==========================
-  const mustCheckStock = qty < 0 && !skipStockCheck && (await isStockManagementOn(product.store, session));
+  const mustCheckStock =
+    qty < 0 && !skipStockCheck && !isService && (await isStockManagementOn(product.store, session));
 
   const filter = { _id: product._id };
-  if (mustCheckStock) {
-    filter.currentStock = { $gte: Math.abs(qty) };
-  }
+  if (mustCheckStock) filter.currentStock = { $gte: Math.abs(qty) };
 
   const update = { $inc: { currentStock: qty } };
-  if (Object.keys(setFields).length) {
-    update.$set = setFields;
-  }
+  if (Object.keys(setFields).length) update.$set = setFields;
 
   const updatedProduct = await Product.findOneAndUpdate(filter, update, {
     new: true,
@@ -618,12 +574,10 @@ export const adjustProductStock = async (data, session = null) => {
     ]);
   }
 
-  // ✅ Batch tracking ON হলে batch-wise stock adjust
   let finalBatchId = batchId;
-  if (data.adjustBatch && (await isBatchTrackingOn(product.store, session))) {
+  if (data.adjustBatch && !isService && (await isBatchTrackingOn(product.store, session))) {
     try {
       if (qty > 0 && data.newBatch) {
-        // Add Stock → নতুন batch
         const nb = await addStockToNewBatch(
           {
             store: product.store,
@@ -640,7 +594,6 @@ export const adjustProductStock = async (data, session = null) => {
         );
         finalBatchId = nb._id;
       } else if (batchId) {
-        // আগের batch-এ add বা reduce
         await adjustBatchQuantity({ store: product.store, product: productId, batchId, delta: qty }, session);
       } else {
         throw new ApiError(400, 'Batch required', [
@@ -648,17 +601,12 @@ export const adjustProductStock = async (data, session = null) => {
         ]);
       }
     } catch (err) {
-      // session ছাড়া চললে product stock আগেই বদলে গেছে → ফেরত দাও
-      if (!session) {
-        await Product.updateOne({ _id: product._id }, { $inc: { currentStock: -qty } });
-      }
+      // Without a session, undo the stock change manually
+      if (!session) await Product.updateOne({ _id: product._id }, { $inc: { currentStock: -qty } });
       throw err;
     }
   }
 
-  // ==========================
-  // CREATE STOCK TRANSACTION
-  // ==========================
   const stockTransaction = new StockTransaction({
     product: productId,
     store: product.store,
@@ -710,13 +658,6 @@ export const forRemoveadjustProductStock = async (data, session = null) => {
 
   if (!product) {
     throw new Error('Product not found');
-  }
-
-  // ==========================
-  // UPDATE CURRENT STOCK
-  // ==========================
-  if (quantity < 0 && product.currentStock <= 0) {
-    return null;
   }
 
   product.currentStock += quantity;
@@ -1003,10 +944,8 @@ export const carryForwardStockToNextFinancialYear = async (storeId) => {
 
   const nextFY = `${startYear + 1}-${endYear + 1}`;
 
-  // Get all products
-  const products = await Product.find({
-    store: storeId,
-  });
+  // Services have no opening stock
+  const products = await Product.find({ store: storeId, type: { $ne: 'service' } });
 
   for (const product of products) {
     const alreadyExists = product.financialYearStocks.some((item) => item.financialYear === nextFY);
@@ -1434,27 +1373,25 @@ const isStockManagementOn = async (storeId, session = null) => {
  * @param {Map}    [params.alreadyReserved] - edit er somoy purono quantity (productId -> qty) ferot dewar jonno
  */
 export const assertSufficientStock = async ({ storeId, items, session, alreadyReserved = new Map() }) => {
-  if (!(await isStockManagementOn(storeId, session))) return; // stock management OFF -> kono check nai
+  if (!(await isStockManagementOn(storeId, session))) return;
 
-  // Same product multiple line e thakle quantity merge koro
   const requiredMap = new Map();
   for (const item of items) {
     if (!item.product) continue;
     const pid = String(item.product);
     requiredMap.set(pid, (requiredMap.get(pid) || 0) + Number(item.quantity || 0));
   }
-
   if (!requiredMap.size) return;
 
   const products = await Product.find({
     _id: { $in: Array.from(requiredMap.keys()) },
     store: storeId,
+    type: { $ne: 'service' },
   })
     .select('name currentStock')
     .session(session);
 
   const errors = [];
-
   for (const product of products) {
     const pid = String(product._id);
     const required = requiredMap.get(pid) || 0;
@@ -1469,7 +1406,5 @@ export const assertSufficientStock = async ({ storeId, items, session, alreadyRe
     }
   }
 
-  if (errors.length) {
-    throw new ApiError(400, 'Insufficient stock', errors);
-  }
+  if (errors.length) throw new ApiError(400, 'Insufficient stock', errors);
 };

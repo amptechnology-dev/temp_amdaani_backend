@@ -310,3 +310,113 @@ export const queryChallans = async ({ store, page = 1, limit = 20, search = '', 
 
   return { docs, totalDocs, page: p, limit: l, totalPages: Math.max(1, Math.ceil(totalDocs / l)) };
 };
+
+export const getLoadingSheetReport = async ({
+  store,
+  startDate = null,
+  endDate = null,
+  search = '',
+  userId = null,
+  todayStart = null,
+  monthStart = null,
+  yearStart = null,
+}) => {
+  const now = new Date();
+  const dToday = todayStart || new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const dMonth = monthStart || new Date(now.getFullYear(), now.getMonth(), 1);
+  const dYear =
+    yearStart || new Date(now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1, 3, 1); // FY: 1 April
+
+  const match = { store: new mongoose.Types.ObjectId(String(store)) };
+  if (userId) match.userId = new mongoose.Types.ObjectId(String(userId));
+
+  // performance: dorkar-er cheye purono sheet tulbo na
+  const lowerBound = startDate ? new Date(Math.min(startDate.getTime(), dYear.getTime())) : null;
+  if (lowerBound) match.deliveredAt = { $gte: lowerBound };
+
+  const q = String(search || '').trim().slice(0, 50);
+
+  const since = (d) => ({ $gte: ['$deliveredAt', d] });
+  const inRange =
+    startDate || endDate
+      ? {
+          $and: [
+            ...(startDate ? [{ $gte: ['$deliveredAt', startDate] }] : []),
+            ...(endDate ? [{ $lte: ['$deliveredAt', endDate] }] : []),
+          ],
+        }
+      : true;
+
+  const rows = await LoadingSheet.aggregate([
+    { $match: match },
+    { $unwind: '$orders' },
+    { $unwind: '$orders.items' },
+    ...(q ? [{ $match: { 'orders.items.name': new RegExp(escapeRx(q), 'i') } }] : []),
+    {
+      $addFields: {
+        qty: { $ifNull: ['$orders.items.quantity', 0] },
+        key: {
+          $ifNull: [
+            { $toString: '$orders.items.product' },
+            { $concat: ['name:', { $toLower: { $ifNull: ['$orders.items.name', ''] } }] },
+          ],
+        },
+      },
+    },
+    {
+      $group: {
+        _id: '$key',
+        product: { $first: '$orders.items.product' },
+        name: { $first: '$orders.items.name' },
+        unit: { $first: '$orders.items.unit' },
+        hsn: { $first: '$orders.items.hsn' },
+        rangeQty: { $sum: { $cond: [inRange, '$qty', 0] } },
+        todayQty: { $sum: { $cond: [since(dToday), '$qty', 0] } },
+        monthQty: { $sum: { $cond: [since(dMonth), '$qty', 0] } },
+        yearQty: { $sum: { $cond: [since(dYear), '$qty', 0] } },
+        sheets: { $addToSet: { $cond: [inRange, '$_id', '$$REMOVE'] } },
+        lastLoadedAt: { $max: '$deliveredAt' },
+      },
+    },
+    {
+      $project: {
+        _id: 0,
+        key: '$_id',
+        product: 1,
+        name: 1,
+        unit: 1,
+        hsn: 1,
+        rangeQty: 1,
+        todayQty: 1,
+        monthQty: 1,
+        yearQty: 1,
+        lastLoadedAt: 1,
+        loadings: { $size: '$sheets' },
+      },
+    },
+    // range-e kichu load na hole product ta report-e dekhabo na
+    ...(startDate || endDate ? [{ $match: { rangeQty: { $gt: 0 } } }] : []),
+    { $sort: { name: 1 } },
+  ]);
+
+  const data = rows.map((r) => ({
+    ...r,
+    rangeQty: round3(r.rangeQty),
+    todayQty: round3(r.todayQty),
+    monthQty: round3(r.monthQty),
+    yearQty: round3(r.yearQty),
+  }));
+
+  const summary = data.reduce(
+    (a, r) => ({
+      products: a.products + 1,
+      rangeQty: round3(a.rangeQty + r.rangeQty),
+      todayQty: round3(a.todayQty + r.todayQty),
+      monthQty: round3(a.monthQty + r.monthQty),
+      yearQty: round3(a.yearQty + r.yearQty),
+    }),
+    { products: 0, rangeQty: 0, todayQty: 0, monthQty: 0, yearQty: 0 }
+  );
+
+  return { rows: data, summary };
+};

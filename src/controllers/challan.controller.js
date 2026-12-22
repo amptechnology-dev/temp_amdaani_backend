@@ -30,3 +30,24 @@ export const getChallans = expressAsyncHandler(async (req, res) => {
   });
   return new ApiResponse(200, data, 'Challans fetched successfully').send(res);
 });
+
+const toDate = (v) => {
+  if (v === undefined || v === null || v === '') return null;
+  const d = new Date(/^\d+$/.test(String(v)) ? Number(v) : v);
+  return Number.isNaN(d.getTime()) ? null : d;
+};
+
+export const getLoadingSheetReport = expressAsyncHandler(async (req, res) => {
+  const isStaff = req.user?.role?.name === roles.STAFF;
+  const data = await challanService.getLoadingSheetReport({
+    store: req.user.store,
+    startDate: toDate(req.query.startDate),
+    endDate: toDate(req.query.endDate),
+    search: req.query.search,
+    todayStart: toDate(req.query.todayStart),
+    monthStart: toDate(req.query.monthStart),
+    yearStart: toDate(req.query.yearStart),
+    userId: isStaff ? req.user._id : null,
+  });
+  return new ApiResponse(200, data, 'Loading sheet report fetched successfully').send(res);
+});

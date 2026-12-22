@@ -8,6 +8,7 @@ const router = Router();
 
 router.use(authenticate);
 
+router.get('/loading-sheet-report', challanController.getLoadingSheetReport);
 router.get('/', challanController.getChallans);
 router.get('/id/:id', validate(challanSchema.challanIdParam), challanController.getChallanById);
 router

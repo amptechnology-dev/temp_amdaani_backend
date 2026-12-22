@@ -39,3 +39,30 @@ export const getAdById = expressAsyncHandler(async (req, res) => {
   if (!ad) throw adNotFound();
   return new ApiResponse(200, ad, 'Ad fetched successfully!').send(res);
 });
+
+export const getPublicAds = expressAsyncHandler(async (req, res) => {
+  const now = new Date();
+  const filters = {
+    isActive: true,
+    $and: [
+      { $or: [{ startDate: null }, { startDate: { $lte: now } }] },
+      { $or: [{ endDate: null }, { endDate: { $gte: now } }] },
+      { $or: [{ imageUrl: { $nin: ['', null] } }, { videoUrl: { $nin: ['', null] } }] },
+    ],
+  };
+
+  const positions = ['dashboard', 'invoice_header', 'invoice_footer'];
+  if (positions.includes(req.query.position)) filters.position = req.query.position;
+
+  const ads = await adsService.getAds(filters);
+  const data = ads.map(({ _id, title, imageUrl, videoUrl, redirectUrl, position }) => ({
+    _id,
+    title,
+    imageUrl,
+    videoUrl,
+    redirectUrl,
+    position,
+  }));
+
+  return new ApiResponse(200, data, 'Ads fetched successfully!').send(res);
+});

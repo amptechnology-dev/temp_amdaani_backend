@@ -7,6 +7,8 @@ import { uploadAdMedia } from '../middlewares/multer.middleware.js';
 
 const router = Router();
 
+router.get('/public', adsController.getPublicAds);
+
 router.use(authenticate);
 
 router

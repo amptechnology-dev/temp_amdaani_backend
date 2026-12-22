@@ -57,3 +57,10 @@ export const deleteFileFromR2 = async (publicBucket = false, fileKey) => {
     logger.error(error, 'Error deleting file from R2.');
   }
 };
+
+export const uploadVideo = async (file, { folder = 'ads' } = {}) => {
+  const ext = file.mimetype === 'video/webm' ? 'webm' : 'mp4';
+  const key = `${folder}/${Bun.randomUUIDv7()}.${ext}`;
+  await r2.write(key, file.buffer, { type: file.mimetype });
+  return key;
+};

@@ -64,3 +64,24 @@ export const uploadApk = multer({
     );
   },
 });
+
+export const uploadAdMedia = multer({
+  storage,
+  limits: { fileSize: 50 * 1024 * 1024 }, // 50MB
+  fileFilter: (req, file, cb) => {
+    const rules = {
+      image: { ext: /^\.(jpe?g|png)$/, mime: /^image\/(jpe?g|png)$/ },
+      video: { ext: /^\.(mp4|webm)$/, mime: /^video\/(mp4|webm)$/ },
+    };
+    const rule = rules[file.fieldname];
+    const ext = path.extname(file.originalname).toLowerCase();
+
+    if (rule && rule.ext.test(ext) && rule.mime.test(file.mimetype)) {
+      return cb(null, true);
+    }
+    cb(new ApiError(400, 'Allowed formats: jpg, jpeg, png for image; mp4, webm for video.'));
+  },
+}).fields([
+  { name: 'image', maxCount: 1 },
+  { name: 'video', maxCount: 1 },
+]);

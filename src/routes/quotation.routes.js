@@ -17,5 +17,12 @@ router.post(
   validate(s.createInvoiceFromQuotation),
   c.createInvoiceFromQuotation
 );
+router.put('/proforma/:id', validate(s.byId), c.createProforma);
+router.post(
+  '/proforma-invoice/:id',
+  checkActiveSubscription,
+  validate(s.createInvoiceFromProforma),
+  c.createInvoiceFromProforma
+);
 
 export default router;

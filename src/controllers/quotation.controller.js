@@ -38,3 +38,14 @@ export const createInvoiceFromQuotation = expressAsyncHandler(async (req, res) =
   if (req.subscription) await updateUsage(req.subscription._id, { $inc: { invoicesUsed: 1 } });
   return send(res, 201, invoice, 'Invoice created successfully');
 });
+
+export const createProforma = expressAsyncHandler(async (req, res) => {
+  const data = await service.createProforma(req.params.id, req.user.store, req.user._id);
+  return send(res, 200, data, 'Proforma Invoice created');
+});
+
+export const createInvoiceFromProforma = expressAsyncHandler(async (req, res) => {
+  const invoice = await service.createInvoiceFromProforma(req.params.id, req.body, req.user.store, req.user._id);
+  if (req.subscription) await updateUsage(req.subscription._id, { $inc: { invoicesUsed: 1 } });
+  return send(res, 201, invoice, 'Invoice created successfully');
+});

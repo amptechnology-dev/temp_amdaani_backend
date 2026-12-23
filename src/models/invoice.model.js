@@ -138,6 +138,7 @@ const invoiceSchema = new mongoose.Schema(
     signatureUrl: String,
     isActive: { type: Boolean, default: true },
     ewayBill: { type: ewayBillSchema, default: undefined },
+    isLocked: { type: Boolean, default: false },
   },
   { timestamps: true }
 );

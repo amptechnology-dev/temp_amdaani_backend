@@ -179,7 +179,6 @@ export const createInvoice = async (data) => {
   }
 };
 
-
 export const updateInvoice = async (invoiceId, data, user = null) => {
   const { items = [] } = data;
 
@@ -200,6 +199,10 @@ export const updateInvoice = async (invoiceId, data, user = null) => {
 
     const invoice = await Invoice.findById(invoiceId).session(session);
     if (!invoice) throw new ApiError(404, 'Invoice not found');
+
+    if (invoice.isLocked) {
+      throw new ApiError(400, 'Invoice created from a Proforma Invoice cannot be edited.');
+    }
 
     if (invoice.ewayBill?.status === 'active') {
       throw new ApiError(400, 'This invoice has an active E-way bill and cannot be edited.', [
@@ -469,7 +472,7 @@ export const getInvoiceById = async (id) => {
 
   const { activeDues, dueCollectedAmount } = await splitInvoicePayments(invoice._id);
 
-  return { ...invoice, isEditLocked: activeDues.length > 0, dueCollectedAmount };
+  return { ...invoice, isEditLocked: Boolean(invoice.isLocked) || activeDues.length > 0, dueCollectedAmount };
 };
 
 export const queryInvoices = async (filter = {}, options = {}) => {

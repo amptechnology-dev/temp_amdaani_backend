@@ -38,3 +38,12 @@ export const createInvoiceFromQuotation = {
   params: yup.object().shape({ id: id() }),
   body: createInvoice.body,
 };
+export const createInvoiceFromProforma = {
+  params: yup.object().shape({ id: id() }),
+  body: yup.object().shape({
+    amountPaid: yup.number().min(0),
+    paymentMethod: yup.string().oneOf(['cash', 'upi', 'card', 'bank_transfer', 'cheque']),
+    paymentNote: yup.string().trim().max(100),
+    remarks: yup.string().trim().max(500),
+  }),
+};

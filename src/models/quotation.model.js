@@ -2,7 +2,7 @@ import mongoose from 'mongoose';
 
 const { ObjectId } = mongoose.Schema.Types;
 
-const itemSchema = new mongoose.Schema(
+export const itemSchema = new mongoose.Schema(
   {
     product: { type: ObjectId, ref: 'Product', required: true },
     name: { type: String, required: true },
@@ -33,7 +33,7 @@ const quotationSchema = new mongoose.Schema(
     validTill: Date,
     items: [itemSchema],
     grandTotal: { type: Number, default: 0 },
-    status: { type: String, enum: ['pending', 'approved', 'proforma', 'invoiced'], default: 'pending' },
+    status: { type: String, enum: ['pending', 'approved', 'invoiced'] },
     proformaNumber: String,
     proformaAt: Date,
     proformaBy: { type: ObjectId, ref: 'User' },

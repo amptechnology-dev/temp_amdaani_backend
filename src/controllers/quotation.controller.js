@@ -14,8 +14,9 @@ export const createQuotation = expressAsyncHandler(async (req, res) => {
 export const getQuotations = expressAsyncHandler(async (req, res) => {
   const filter = { store: req.user.store };
   if (req.user?.role?.name === roles.STAFF) filter.userId = req.user._id;
+
   const data = await service.queryQuotations(filter, req.query.limit);
-  return send(res, 200, data, 'Quotations fetched successfully');
+  return send(res, 200, data, 'Documents fetched successfully');
 });
 
 export const getQuotationById = expressAsyncHandler(async (req, res) => {
@@ -25,7 +26,7 @@ export const getQuotationById = expressAsyncHandler(async (req, res) => {
 
 export const updateQuotation = expressAsyncHandler(async (req, res) => {
   const data = await service.updateQuotation(req.params.id, req.body, req.user.store);
-  return send(res, 200, data, 'Quotation updated successfully');
+  return send(res, 200, data, 'Updated successfully');
 });
 
 export const approveQuotation = expressAsyncHandler(async (req, res) => {
@@ -35,17 +36,6 @@ export const approveQuotation = expressAsyncHandler(async (req, res) => {
 
 export const createInvoiceFromQuotation = expressAsyncHandler(async (req, res) => {
   const invoice = await service.createInvoiceFromQuotation(req.params.id, req.body, req.user.store, req.user._id);
-  if (req.subscription) await updateUsage(req.subscription._id, { $inc: { invoicesUsed: 1 } });
-  return send(res, 201, invoice, 'Invoice created successfully');
-});
-
-export const createProforma = expressAsyncHandler(async (req, res) => {
-  const data = await service.createProforma(req.params.id, req.user.store, req.user._id);
-  return send(res, 200, data, 'Proforma Invoice created');
-});
-
-export const createInvoiceFromProforma = expressAsyncHandler(async (req, res) => {
-  const invoice = await service.createInvoiceFromProforma(req.params.id, req.body, req.user.store, req.user._id);
   if (req.subscription) await updateUsage(req.subscription._id, { $inc: { invoicesUsed: 1 } });
   return send(res, 201, invoice, 'Invoice created successfully');
 });

@@ -73,5 +73,7 @@ import challanRoute from './challan.route.js';
 router.use('/challan', challanRoute);
 import voiceAuthRoutes from './voiceAuth.routes.js';
 router.use('/v1/voice-auth', voiceAuthRoutes);
+import proformaRoute from './proforma.route.js';
+router.use('/proforma', proformaRoute);
 
 export default router;

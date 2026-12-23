@@ -20,6 +20,8 @@ import {
   isBatchTrackingOn,
   generateBatchNo,
   assertBatchNoFormat,
+  normalizeFormBatches,
+  syncFormBatches,
 } from './batch.service.js';
 
 export const createProduct = async (data, session = null) => {
@@ -31,7 +33,8 @@ export const createProduct = async (data, session = null) => {
       batchNo,
       mfgDate,
       expiryDate,
-      barcodeGenerated,
+      barcodeGenerated, // ager client pathale ignore hobe
+      batches,
       ...productData
     } = data;
 
@@ -41,22 +44,34 @@ export const createProduct = async (data, session = null) => {
     const currentFY = store.currentFinancialYear;
     if (!currentFY) throw new Error('Current financial year not found');
 
-    // Services never have opening stock, barcode or batch
     const isService = productData.type === 'service';
     const barcodeOn = !!store.settings?.batchTracking;
     const batchOn = !isService && (!!store.settings?.batchTracking || !!store.settings?.batchNumberTracking);
-
     const code = String(barcode || '').trim();
-    const qty = isService ? 0 : Number(openingStock) || 0;
-    const stockValue = isService ? 0 : Number(value) || 0;
 
-    let finalBatchNo = String(batchNo || '').trim() || (barcodeOn && barcodeGenerated && code ? code : '');
+    // user batch add korle tobei batch mode
+    const useBatches = batchOn && Array.isArray(batches) && batches.length > 0;
+    let batchRows = [];
+    let qty = 0;
+    let stockValue = 0;
+    let finalBatchNo = '';
 
-    if (batchOn) {
-      assertValidDates(mfgDate, expiryDate, productData.name);
-      // Auto-generate when there is opening stock but no batch number
-      if (qty > 0 && !finalBatchNo) finalBatchNo = await generateBatchNo(store._id, null, session);
-      assertBatchNoFormat(finalBatchNo, productData.name);
+    if (useBatches) {
+      batchRows = normalizeFormBatches(batches, {
+        gstRate: productData.gstRate,
+        purchaseGstRate: productData.purchaseGstRate,
+        label: productData.name,
+      });
+      qty = batchRows.reduce((s, r) => s + r.quantity, 0);
+      stockValue = Number(batchRows.reduce((s, r) => s + r.quantity * r.purchaseRate, 0).toFixed(2));
+    } else {
+      qty = isService ? 0 : Number(openingStock) || 0;
+      stockValue = isService ? 0 : Number(value) || 0;
+      finalBatchNo = String(batchNo || '').trim(); // auto generate hobe na
+      if (batchOn) {
+        assertValidDates(mfgDate, expiryDate, productData.name);
+        assertBatchNoFormat(finalBatchNo, productData.name);
+      }
     }
 
     if (barcodeOn && code) {
@@ -78,13 +93,17 @@ export const createProduct = async (data, session = null) => {
         transactionType: StockTransactionType.OPENINGSTOCK,
         quantity: qty,
         direction: 'IN',
-        rate: stockValue,
+        rate: qty > 0 ? stockValue / qty : 0,
         totalAmount: Number(stockValue.toFixed(2)),
       });
       await stockTransaction.save({ session });
     }
 
-    if (batchOn && finalBatchNo) {
+    if (useBatches) {
+      if (batchRows.length) {
+        await syncFormBatches({ store: store._id, product: saveData._id, rows: batchRows }, session);
+      }
+    } else if (batchOn && finalBatchNo) {
       await upsertOpeningBatch(
         {
           store: store._id,
@@ -191,11 +210,13 @@ export const getProductById = async (id) => {
     .select('batchNo mfgDate expiryDate quantity')
     .lean();
 
-  return { ...product, financialYearStock, openingBatch };
+  const batches = await ProductBatch.find({ store: product.store, product: product._id }).sort({ createdAt: 1 }).lean();
+
+  return { ...product, financialYearStock, openingBatch, batches };
 };
 
 export const updateProductById = async (id, data, session = null) => {
-  const { openingStock, value, barcode, batchNo, mfgDate, expiryDate, barcodeGenerated, ...updateData } = data;
+  const { openingStock, value, barcode, batchNo, mfgDate, expiryDate, barcodeGenerated, batches, ...updateData } = data;
 
   const product = await Product.findById(id).session(session);
   if (!product) return null;
@@ -209,42 +230,53 @@ export const updateProductById = async (id, data, session = null) => {
   const isService = (updateData.type || product.type) === 'service';
   const barcodeOn = !!store.settings?.batchTracking;
   const batchOn = !isService && (!!store.settings?.batchTracking || !!store.settings?.batchNumberTracking);
+  const useBatches = batchOn && Array.isArray(batches) && batches.length > 0;
 
   const fyIndex = product.financialYearStocks.findIndex((fy) => fy.financialYear === currentFY);
   const previousOpeningStock = fyIndex > -1 ? Number(product.financialYearStocks[fyIndex].stock) || 0 : 0;
   const previousValue = fyIndex > -1 ? Number(product.financialYearStocks[fyIndex].value) || 0 : 0;
 
-  const isStockUpdate = !isService && (openingStock !== undefined || value !== undefined);
-  const newOpeningStock = openingStock !== undefined ? Number(openingStock) || 0 : previousOpeningStock;
-  const newValue = value !== undefined ? Number(value) || 0 : previousValue;
-  const diff = isStockUpdate ? newOpeningStock - previousOpeningStock : 0;
+  let isStockUpdate = false;
+  let newOpeningStock = previousOpeningStock;
+  let newValue = previousValue;
+  let diff = 0;
+  let batchRows = [];
 
-  if (isStockUpdate && newOpeningStock === 0 && newValue !== 0) {
-    throw new Error('Opening stock quantity cannot be 0 while opening stock value is greater than 0');
+  if (useBatches) {
+    batchRows = normalizeFormBatches(batches, {
+      gstRate: updateData.gstRate ?? product.gstRate,
+      purchaseGstRate: updateData.purchaseGstRate ?? product.purchaseGstRate ?? product.gstRate,
+      label: product.name,
+    });
+  } else {
+    isStockUpdate = !isService && (openingStock !== undefined || value !== undefined);
+    newOpeningStock = openingStock !== undefined ? Number(openingStock) || 0 : previousOpeningStock;
+    newValue = value !== undefined ? Number(value) || 0 : previousValue;
+    diff = isStockUpdate ? newOpeningStock - previousOpeningStock : 0;
+
+    if (isStockUpdate && newOpeningStock === 0 && newValue !== 0) {
+      throw new Error('Opening stock quantity cannot be 0 while opening stock value is greater than 0');
+    }
   }
-
-  let newBarcodeAsBatch = false;
 
   try {
     const code = String(barcode || '').trim();
     if (barcodeOn && code && product.barcodes?.[0] !== code) {
       await assertBarcodesFree(store._id, [code], product._id, session);
       product.barcodes = [code, ...(product.barcodes || []).slice(1).filter((b) => b !== code)];
-      newBarcodeAsBatch = Boolean(barcodeGenerated);
     }
 
-    let finalBatchNo = String(batchNo || '').trim() || (newBarcodeAsBatch ? code : '');
+    let finalBatchNo = '';
 
-    // Auto-generate only when stock is added and no opening batch exists yet
-    if (batchOn && diff > 0 && !finalBatchNo) {
-      const hasOpening = await ProductBatch.exists({
-        store: store._id,
-        product: product._id,
-        isOpening: true,
-      }).session(session);
-      if (!hasOpening) finalBatchNo = await generateBatchNo(store._id, product._id, session);
+    if (useBatches) {
+      if (batchRows.length) {
+        const r = await syncFormBatches({ store: store._id, product: product._id, rows: batchRows }, session);
+        diff = r.qtyDelta;
+        newOpeningStock = Math.max(Number((previousOpeningStock + diff).toFixed(3)), 0);
+        newValue = newOpeningStock > 0 ? Math.max(Number((previousValue + r.valueDelta).toFixed(2)), 0) : 0;
+        isStockUpdate = diff !== 0 || r.valueDelta !== 0;
+      }
     }
-    if (batchOn) assertBatchNoFormat(finalBatchNo, product.name);
 
     if (isStockUpdate) {
       product.currentStock = (Number(product.currentStock) || 0) + diff;
@@ -271,13 +303,13 @@ export const updateProductById = async (id, data, session = null) => {
         transactionType: StockTransactionType.OPENINGSTOCK,
         quantity: newOpeningStock,
         direction: 'IN',
-        rate: newValue,
-        totalAmount: Number((newValue * Math.abs(newOpeningStock)).toFixed(2)),
+        rate: newOpeningStock ? newValue / newOpeningStock : 0,
+        totalAmount: Number(newValue.toFixed(2)),
       });
       await stockTransaction.save({ session });
     }
 
-    if (batchOn && (diff !== 0 || finalBatchNo || mfgDate !== undefined || expiryDate !== undefined)) {
+    if (!useBatches && batchOn && (diff !== 0 || finalBatchNo || mfgDate !== undefined || expiryDate !== undefined)) {
       assertValidDates(mfgDate, expiryDate, saved.name);
       await upsertOpeningBatch(
         {

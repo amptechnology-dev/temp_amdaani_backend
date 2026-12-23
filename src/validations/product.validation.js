@@ -3,6 +3,21 @@ import { isValidObjectId } from 'mongoose';
 
 const statusEnum = ['active', 'inactive', 'deleted'];
 
+const batchesSchema = yup
+  .array()
+  // FormData theke JSON string ashle parse korbe
+  .transform((value, originalValue) => {
+    if (typeof originalValue !== 'string') return value;
+    try {
+      return JSON.parse(originalValue);
+    } catch {
+      return originalValue;
+    }
+  })
+  // mixed() rakha hoyeche jate stripUnknown thakleo batch-er field muche na jay
+  .of(yup.mixed().test('is-object', 'Invalid batch entry', (v) => !!v && typeof v === 'object' && !Array.isArray(v)))
+  .optional();
+
 export const createProductSchema = {
   body: yup.object().shape({
     name: yup
@@ -15,7 +30,7 @@ export const createProductSchema = {
     category: yup
       .string()
       .trim()
-      .transform((v) => (v.trim() == '' ? undefined : v)),
+      .transform((v) => (v?.trim() === '' ? undefined : v)),
     brand: yup.string().trim().max(255),
     sku: yup.string().trim().max(100),
     hsn: yup.string().trim().max(50),
@@ -49,8 +64,7 @@ export const createProductSchema = {
       .number()
       .typeError('GST rate must be a number')
       .min(0, 'GST rate cannot be negative')
-      .max(28, 'GST rate cannot be more than 100'),
-    mrp: yup.number().typeError('GST rate must be a number').min(0, 'GST rate cannot be negative'),
+      .max(28, 'GST rate cannot be more than 28'),
     openingStock: yup
       .number()
       .typeError('Opening stock must be a number')
@@ -60,7 +74,7 @@ export const createProductSchema = {
       .number()
       .typeError('GST rate must be a number')
       .min(0, 'GST rate cannot be negative')
-      .max(28, 'GST rate cannot be more than 100'),
+      .max(28, 'GST rate cannot be more than 28'),
     weight: yup.number().typeError('Weight must be a number').min(0, 'Weight cannot be negative'),
     tags: yup.array().of(yup.string().trim().max(50)),
     status: yup.string().oneOf(statusEnum, 'Invalid status').default('active'),
@@ -77,6 +91,7 @@ export const createProductSchema = {
       }),
     mfgDate: yup.date().nullable().typeError('Invalid manufacture date'),
     expiryDate: yup.date().nullable().typeError('Invalid expiry date'),
+    batches: batchesSchema,
   }),
 };
 
@@ -90,7 +105,7 @@ export const updateProductSchema = {
       category: yup
         .string()
         .trim()
-        .transform((v) => (v.trim() == '' ? undefined : v)),
+        .transform((v) => (v?.trim() === '' ? undefined : v)),
       brand: yup.string().trim().max(255),
       sku: yup.string().trim().max(100),
       hsn: yup.string().trim().max(50),
@@ -125,12 +140,12 @@ export const updateProductSchema = {
         .number()
         .typeError('GST rate must be a number')
         .min(0, 'GST rate cannot be negative')
-        .max(28, 'GST rate cannot be more than 100'),
+        .max(28, 'GST rate cannot be more than 28'),
       gstRate: yup
         .number()
         .typeError('GST rate must be a number')
         .min(0, 'GST rate cannot be negative')
-        .max(28, 'GST rate cannot be more than 100'),
+        .max(28, 'GST rate cannot be more than 28'),
       weight: yup.number().typeError('Weight must be a number').min(0, 'Weight cannot be negative'),
       tags: yup.array().of(yup.string().trim().max(50)),
       status: yup.string().oneOf(statusEnum, 'Invalid status'),
@@ -147,10 +162,7 @@ export const updateProductSchema = {
         }),
       mfgDate: yup.date().nullable().typeError('Invalid manufacture date'),
       expiryDate: yup.date().nullable().typeError('Invalid expiry date'),
-      barcode: yup.string().trim().max(64).nullable(),
-      barcodeGenerated: yup.boolean().nullable(),
-      mfgDate: yup.date().nullable().typeError('Invalid manufacture date'),
-      expiryDate: yup.date().nullable().typeError('Invalid expiry date'),
+      batches: batchesSchema,
     })
     .test('emty-body', 'At least one field must be updated', (v) => v && Object.keys(v).length > 0),
 };

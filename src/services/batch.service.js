@@ -168,17 +168,36 @@ export const resolveScan = async (storeId, code) => {
   if (!c) throw new ApiError(400, 'Barcode is required');
   const product = await Product.findOne({ store: storeId, barcodes: c, status: { $ne: 'cancelled' } }).lean();
   if (!product) return { found: false, code: c };
-  const batches = await getBatchesForProduct(storeId, product._id);
-  const exact = batches.find((b) => b.batchNo === c && !b.isExpired && b.quantity > 0);
+
+  const store = await Store.findById(storeId).select('settings.stockManagement').lean();
+  const stockOn = !!store?.settings?.stockManagement;
+  const batches = await getBatchesForProduct(storeId, product._id, { onlyAvailable: stockOn });
+  const live = batches.filter((b) => !b.isExpired);
+  const exact = live.find((b) => b.batchNo === c && (!stockOn || b.quantity > 0));
+
   return {
     found: true,
     product,
     batches,
-    suggestedBatch: exact || batches.find((b) => !b.isExpired) || null,
+    suggestedBatch: exact || live.find((b) => b.quantity > 0) || live[0] || null,
   };
 };
 
 /* ───────────────────────── PURCHASE ───────────────────────── */
+
+const purchaseRates = (it) => {
+  const price = Number(it.rate || 0);
+  const g = Number(it.gstRate || 0);
+  const incl = Boolean(it.isPurchaseTaxInclusive);
+  const ex = incl && g > 0 ? price / (1 + g / 100) : price;
+  const withGst = incl ? price : price * (1 + g / 100);
+  return {
+    purchasePrice: round2(price),
+    isPurchaseTaxInclusive: incl,
+    purchaseRate: round2(ex),
+    purchaseRateInclGst: round2(withGst),
+  };
+};
 
 export const applyBatchesForPurchase = async (purchase, session = null) => {
   const mode = await getBatchMode(purchase.store, session);
@@ -204,12 +223,12 @@ export const applyBatchesForPurchase = async (purchase, session = null) => {
     const expiryDate = item.expiryDate || null;
     assertValidDates(mfgDate, expiryDate, item.name);
 
-    let batchNo = clean(item.batchNo) || (item.barcodeAsBatch && barcode ? barcode : '');
+    let batchNo = clean(item.batchNo);
     if (!batchNo) batchNo = await generateBatchNo(purchase.store, item.product, session);
     assertBatchNoFormat(batchNo, item.name);
 
     if (clean(item.batchNo) !== batchNo) {
-      item.batchNo = batchNo; // saved on the purchase so edit/cancel can reverse it
+      item.batchNo = batchNo;
       batchNoAssigned = true;
     }
 
@@ -220,6 +239,21 @@ export const applyBatchesForPurchase = async (purchase, session = null) => {
         { $addToSet: { barcodes: barcode } },
         { session }
       );
+    }
+
+    const rates = { ...purchaseRates(item), purchaseGstRate: Number(item.gstRate || 0) };
+
+    // purchase screen theke deoa sale details (blank = product-er value)
+    const sale = {};
+    if (item.saleSellingPrice != null) sale.sellingPrice = Number(item.saleSellingPrice);
+    if (item.saleGstRate != null) sale.gstRate = Number(item.saleGstRate);
+    if (item.saleIsTaxInclusive != null) sale.isTaxInclusive = Boolean(item.saleIsTaxInclusive);
+    if (item.saleDiscountValue != null) {
+      const v = Number(item.saleDiscountValue);
+      const isPct = item.saleDiscountType === 'percentage';
+      sale.discountType = isPct ? 'percentage' : 'amount';
+      sale.discountPercentage = isPct ? v : 0;
+      sale.discountPrice = isPct ? round2((Number(item.saleSellingPrice || 0) * v) / 100) : v;
     }
 
     const existing = await ProductBatch.findOne({ store: purchase.store, product: item.product, batchNo }).session(
@@ -236,7 +270,8 @@ export const applyBatchesForPurchase = async (purchase, session = null) => {
             mfgDate,
             expiryDate,
             quantity: qty,
-            purchaseRate: round2(netRate(item)),
+            ...rates,
+            ...sale,
             mrp: Number(item.mrp || 0),
           },
         ],
@@ -255,7 +290,7 @@ export const applyBatchesForPurchase = async (purchase, session = null) => {
       ]);
     }
 
-    const $set = { purchaseRate: round2(netRate(item)) };
+    const $set = { ...rates, ...sale };
     if (item.mrp) $set.mrp = Number(item.mrp);
     if (existing.quantity <= 0) {
       $set.expiryDate = expiryDate;
@@ -317,6 +352,9 @@ export const reverseBatchesForPurchase = async (purchase, session = null, { stri
 export const allocateBatchesForSale = async (invoice, session = null) => {
   if (!(await isBatchTrackingOn(invoice.store, session))) return;
 
+  const store = await Store.findById(invoice.store).select('settings.stockManagement').session(session).lean();
+  const stockOn = !!store?.settings?.stockManagement;
+
   for (const item of invoice.items || []) {
     const qty = Number(item.quantity || 0);
     if (!item.batch || qty <= 0) continue;
@@ -328,19 +366,14 @@ export const allocateBatchesForSale = async (invoice, session = null) => {
     }
     if (isExpired(batch.expiryDate)) {
       throw new ApiError(400, 'Expired batch', [
-        {
-          source: 'body',
-          field: 'items',
-          message: `${item.name}: batch ${batch.batchNo} expired on ${ymd(batch.expiryDate)}`,
-        },
+        { source: 'body', field: 'items', message: `${item.name}: batch ${batch.batchNo} expired on ${ymd(batch.expiryDate)}` },
       ]);
     }
 
-    const updated = await ProductBatch.findOneAndUpdate(
-      { _id: batch._id, quantity: { $gte: qty } },
-      { $inc: { quantity: -qty } },
-      { new: true, session }
-    );
+    const filter = { _id: batch._id };
+    if (stockOn) filter.quantity = { $gte: qty }; // stock off hole aatkabe na
+
+    const updated = await ProductBatch.findOneAndUpdate(filter, { $inc: { quantity: -qty } }, { new: true, session });
     if (!updated) {
       throw new ApiError(400, 'Insufficient batch stock', [
         {
@@ -450,7 +483,7 @@ export const addStockToNewBatch = async (
     ]);
   }
 
-  let batchNo = clean(typedBatchNo) || (barcodeGenerated && code ? code : '');
+  let batchNo = clean(typedBatchNo);
   if (!batchNo) batchNo = await generateBatchNo(store, product, session);
   assertBatchNoFormat(batchNo);
 
@@ -710,4 +743,118 @@ export const getBatchStockReport = async ({ store, search = '', stock = 'instock
     },
     products,
   };
+};
+
+const round3b = (n) => Math.round((Number(n) + Number.EPSILON) * 1000) / 1000;
+
+// Product form theke asha batch row gulo validate + rate hishab
+export const normalizeFormBatches = (rows = [], { gstRate = 0, purchaseGstRate, label = 'Item' } = {}) => {
+  const seen = new Set();
+
+  return rows.map((r) => {
+    const batchNo = clean(r.batchNo);
+    assertBatchNoFormat(batchNo, label);
+    assertValidDates(r.mfgDate, r.expiryDate, label);
+
+    if (batchNo) {
+      const k = batchNo.toLowerCase();
+      if (seen.has(k)) {
+        throw new ApiError(400, 'Duplicate batch number', [
+          { source: 'body', field: 'batches', message: `${label}: batch number ${batchNo} is entered more than once` },
+        ]);
+      }
+      seen.add(k);
+    }
+
+    const quantity = Number(r.quantity) || 0;
+    if (quantity < 0) {
+      throw new ApiError(400, 'Invalid batch quantity', [
+        { source: 'body', field: 'batches', message: `${label}: batch quantity cannot be negative` },
+      ]);
+    }
+
+    const sg = Number(r.gstRate ?? gstRate ?? 0);
+    const pg = Number(r.purchaseGstRate ?? purchaseGstRate ?? sg);
+    const price = Number(r.purchasePrice) || 0;
+    const incl = Boolean(r.isPurchaseTaxInclusive);
+    const ex = incl && pg > 0 ? price / (1 + pg / 100) : price;
+    const withGst = incl ? price : ex * (1 + pg / 100);
+    const sp =
+      r.sellingPrice === '' || r.sellingPrice === null || r.sellingPrice === undefined ? null : Number(r.sellingPrice);
+
+    return {
+      _id: r._id && mongoose.isValidObjectId(r._id) ? String(r._id) : null,
+      batchNo,
+      mfgDate: r.mfgDate || null,
+      expiryDate: r.expiryDate || null,
+      quantity,
+      purchasePrice: round2(price),
+      isPurchaseTaxInclusive: incl,
+      purchaseRate: round2(ex),
+      purchaseRateInclGst: round2(withGst),
+      purchaseGstRate: pg,
+      sellingPrice: Number.isFinite(sp) ? sp : null,
+      isTaxInclusive: Boolean(r.isTaxInclusive),
+      gstRate: sg,
+      discountType: r.discountType === 'percentage' ? 'percentage' : 'amount',
+      discountPrice: Number(r.discountPrice) || 0,
+      discountPercentage: Number(r.discountPercentage) || 0,
+      mrp: Number(r.mrp) || 0,
+    };
+  });
+};
+
+// Product form-er batch row gulo DB-te sync kore.
+// - _id thakle: oi batch update (opening batch hole qty-o, purchase theke toiri hole qty change hobe na)
+// - _id na thakle: notun OPENING batch
+// Return: opening stock-e koto qty / value badlo
+export const syncFormBatches = async ({ store, product, rows }, session = null) => {
+  const existing = await ProductBatch.find({ store, product }).session(session);
+  const byId = new Map(existing.map((b) => [String(b._id), b]));
+
+  let qtyDelta = 0;
+  let valueDelta = 0;
+
+  for (const r of rows) {
+    const { _id, batchNo: typedNo, quantity, ...fields } = r;
+    const cur = _id ? byId.get(_id) : null;
+    if (_id && !cur) throw new ApiError(404, 'Batch not found');
+
+    if (cur) {
+      const $set = { ...fields };
+      if (typedNo && typedNo !== cur.batchNo) {
+        await assertBatchNoFree(store, product, typedNo, cur._id, session);
+        $set.batchNo = typedNo;
+      }
+
+      const oldQty = Number(cur.quantity || 0);
+      const delta = cur.isOpening ? round3b(quantity - oldQty) : 0;
+
+      const filter = { _id: cur._id };
+      if (delta < 0) filter.quantity = { $gte: Math.abs(delta) };
+      const update = { $set };
+      if (delta) update.$inc = { quantity: delta };
+
+      const updated = await ProductBatch.findOneAndUpdate(filter, update, { new: true, session });
+      if (!updated) {
+        throw new ApiError(400, 'Cannot reduce batch quantity below what is already sold', [
+          { source: 'body', field: 'batches', message: `Batch ${cur.batchNo}: quantity cannot be reduced` },
+        ]);
+      }
+
+      if (cur.isOpening) {
+        qtyDelta += delta;
+        valueDelta += quantity * fields.purchaseRate - oldQty * Number(cur.purchaseRate || 0);
+      }
+      continue;
+    }
+
+    const batchNo = typedNo || (await generateBatchNo(store, product, session));
+    await assertBatchNoFree(store, product, batchNo, null, session);
+    await ProductBatch.create([{ ...fields, store, product, batchNo, quantity, isOpening: true }], { session });
+    qtyDelta += quantity;
+    valueDelta += quantity * fields.purchaseRate;
+  }
+
+  return { qtyDelta: round3b(qtyDelta), valueDelta: round2(valueDelta) };
 };

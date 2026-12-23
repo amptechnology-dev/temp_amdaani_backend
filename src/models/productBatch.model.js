@@ -10,6 +10,16 @@ const productBatchSchema = new mongoose.Schema(
     quantity: { type: Number, default: 0 },
     purchaseRate: { type: Number, default: 0 }, // per unit, ex-GST (for stock value)
     mrp: { type: Number, default: 0 },
+    purchasePrice: { type: Number, default: 0 }, // jeta user dilo (incl/excl jai hok)
+    isPurchaseTaxInclusive: { type: Boolean, default: false },
+    purchaseRateInclGst: { type: Number, default: 0 }, // per unit, with GST
+    sellingPrice: { type: Number, default: null }, // null = product-er price
+    isTaxInclusive: { type: Boolean, default: false }, // selling price GST-inclusive kina
+    gstRate: { type: Number, default: null }, // sale GST, null = product-er
+    purchaseGstRate: { type: Number, default: null },
+    discountType: { type: String, enum: ['percentage', 'amount'], default: 'amount' },
+    discountPrice: { type: Number, default: 0 },
+    discountPercentage: { type: Number, default: 0 },
     isOpening: { type: Boolean, default: false },
   },
   { timestamps: true }

@@ -35,18 +35,27 @@ const nextInvoiceNumber = async (store) => {
 // ======================================================================
 const ADD_STOCK_ASK = 'Stock will go negative. Do you want to continue?';
 
-const applyStockLimits = (store, lines) => {
-  if (!store.settings?.stockManagement) return { lines, issues: [], warnings: [] };
+const isBatchStore = (store) => !!(store.settings?.batchTracking || store.settings?.batchNumberTracking);
 
-  const free = new Map(); // productId -> stock not used by an earlier line of this order
+const applyStockLimits = (store, lines) => {
+  const batchOn = isBatchStore(store);
+  if (!batchOn && !store.settings?.stockManagement) return { lines, issues: [], warnings: [] };
+
+  const free = new Map();
   const issues = [];
   const warnings = [];
+  const ending = batchOn ? 'Bill cannot be created until stock is added.' : ADD_STOCK_ASK;
 
   for (const line of lines) {
     const { p } = line;
 
-    // a product that could not be saved has no stock record to check
-    if (!p) continue;
+    if (!p) {
+      if (batchOn) {
+        issues.push({ productId: null, name: line.name, message: `"${line.name}" has no stock. ${ending}` });
+      }
+      continue;
+    }
+    if (p.type === 'service') continue;
 
     const id = String(p._id);
     const pUnit = productUnit(p);
@@ -60,14 +69,7 @@ const applyStockLimits = (store, lines) => {
 
     const available = free.get(id);
     free.set(id, Math.max(0, round3(available - need)));
-
     if (need <= available) continue;
-
-    const shortfall = round3(need - available);
-
-    const message = line.isNew
-      ? `New product "${p.name}" has no stock (needed ${need} ${pUnit}). ${ADD_STOCK_ASK}`
-      : `Only ${available} ${pUnit} of "${p.name}" is in stock, but you want ${need} ${pUnit} (${shortfall} ${pUnit} short). ${ADD_STOCK_ASK}`;
 
     issues.push({
       productId: id,
@@ -76,8 +78,8 @@ const applyStockLimits = (store, lines) => {
       unit: pUnit,
       requested: need,
       available,
-      shortfall,
-      message,
+      shortfall: round3(need - available),
+      message: `Only ${available} ${pUnit} of "${p.name}" is in stock, you want ${need} ${pUnit}. ${ending}`,
     });
   }
 
@@ -233,7 +235,8 @@ const draftFromAI = async (store, userId, products, customers, ai) => {
     stockManagement: Boolean(store.settings?.stockManagement),
     stockIssues: stock.issues,
     // true -> show stockIssues[].message; if the user says yes, create the invoice with allowNegativeStock: true
-    needsStockConfirmation: stock.issues.length > 0,
+    stockBlocked: isBatchStore(store) && stock.issues.length > 0,
+    needsStockConfirmation: !isBatchStore(store) && stock.issues.length > 0,
     warnings,
     invoice,
   };
@@ -245,7 +248,16 @@ const draftFromAI = async (store, userId, products, customers, ai) => {
 // ======================================================================
 export const buildVoiceDraft = async (storeId, userId, file, subscription) => {
   const { store, products, parties } = await loadContext(storeId, Customer);
-  const { ai, billing } = await askAI({ source: 'audio', kind: 'sale', storeId, userId, subscription, file, products, parties });
+  const { ai, billing } = await askAI({
+    source: 'audio',
+    kind: 'sale',
+    storeId,
+    userId,
+    subscription,
+    file,
+    products,
+    parties,
+  });
 
   const draft = await draftFromAI(store, userId, products, parties, ai);
   return { transcript: String(ai.transcript || ''), ...draft, aiBilling: billing };
@@ -253,7 +265,16 @@ export const buildVoiceDraft = async (storeId, userId, file, subscription) => {
 
 export const buildImageDraft = async (storeId, userId, file, subscription) => {
   const { store, products, parties } = await loadContext(storeId, Customer);
-  const { ai, billing } = await askAI({ source: 'image', kind: 'sale', storeId, userId, subscription, file, products, parties });
+  const { ai, billing } = await askAI({
+    source: 'image',
+    kind: 'sale',
+    storeId,
+    userId,
+    subscription,
+    file,
+    products,
+    parties,
+  });
 
   const draft = await draftFromAI(store, userId, products, parties, ai);
   return { extractedText: String(ai.extractedText || ''), ...draft, aiBilling: billing };

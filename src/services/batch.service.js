@@ -166,20 +166,20 @@ export const getSuggestedBatchForPurchase = async (storeId, productId) => {
 export const resolveScan = async (storeId, code) => {
   const c = clean(code);
   if (!c) throw new ApiError(400, 'Barcode is required');
+
   const product = await Product.findOne({ store: storeId, barcodes: c, status: { $ne: 'cancelled' } }).lean();
   if (!product) return { found: false, code: c };
 
-  const store = await Store.findById(storeId).select('settings.stockManagement').lean();
-  const stockOn = !!store?.settings?.stockManagement;
-  const batches = await getBatchesForProduct(storeId, product._id, { onlyAvailable: stockOn });
-  const live = batches.filter((b) => !b.isExpired);
-  const exact = live.find((b) => b.batchNo === c && (!stockOn || b.quantity > 0));
+  const all = await getBatchesForProduct(storeId, product._id, { onlyAvailable: false });
+  const batches = all.filter((b) => !b.isExpired && b.quantity > 0);
+  const exact = batches.find((b) => b.batchNo === c);
 
   return {
     found: true,
     product,
     batches,
-    suggestedBatch: exact || live.find((b) => b.quantity > 0) || live[0] || null,
+    suggestedBatch: exact || batches[0] || null,
+    noUsableBatch: all.length > 0 && batches.length === 0,
   };
 };
 
@@ -366,7 +366,11 @@ export const allocateBatchesForSale = async (invoice, session = null) => {
     }
     if (isExpired(batch.expiryDate)) {
       throw new ApiError(400, 'Expired batch', [
-        { source: 'body', field: 'items', message: `${item.name}: batch ${batch.batchNo} expired on ${ymd(batch.expiryDate)}` },
+        {
+          source: 'body',
+          field: 'items',
+          message: `${item.name}: batch ${batch.batchNo} expired on ${ymd(batch.expiryDate)}`,
+        },
       ]);
     }
 
@@ -516,24 +520,144 @@ export const addStockToNewBatch = async (
   return batch;
 };
 
-// one-time: existing stock → OPENING batch (called when the setting is turned ON)
-// Setting ON করার সময়: যে product-এর stock আছে কিন্তু কোনো batch নেই, তার stock → Opening batch (auto batch no)
-export const bootstrapBatches = async (storeId) => {
-  const products = await Product.find({ store: storeId, currentStock: { $gt: 0 }, type: { $ne: 'service' } });
-  let created = 0;
-  for (const p of products) {
-    if (await ProductBatch.exists({ store: storeId, product: p._id })) continue;
-    await ProductBatch.create({
-      store: storeId,
-      product: p._id,
-      batchNo: await generateBatchNo(storeId, p._id),
-      quantity: p.currentStock,
-      purchaseRate: p.costPrice || 0,
-      isOpening: true,
-    });
-    created++;
+// Product er current stock er sathe batch quantity sync kore. Batch na thakle default batch banay.
+export const reconcileProductBatch = async (product, session = null, defaults = {}) => {
+  if (!product || product.type === 'service') return;
+
+  const store = product.store;
+  const batches = await ProductBatch.find({ store, product: product._id }).session(session);
+  const target = Math.max(Number(product.currentStock) || 0, 0);
+
+  const createBatch = async (quantity) => {
+    const batchNo = clean(defaults.batchNo) || (await generateBatchNo(store, product._id, session));
+    assertBatchNoFormat(batchNo, product.name);
+    await ProductBatch.create(
+      [
+        {
+          store,
+          product: product._id,
+          batchNo,
+          mfgDate: defaults.mfgDate || null,
+          expiryDate: defaults.expiryDate || null,
+          quantity,
+          purchaseRate: round2(defaults.purchaseRate ?? product.costPrice ?? 0),
+          isOpening: true,
+        },
+      ],
+      { session }
+    );
+  };
+
+  if (!batches.length) return createBatch(target);
+
+  let diff = round3b(target - batches.reduce((s, b) => s + Number(b.quantity || 0), 0));
+
+  if (diff > 0) {
+    const live = batches.filter((b) => !isExpired(b.expiryDate));
+    const receiver = live.find((b) => b.isOpening) || live.sort(fefoSort)[live.length - 1];
+    if (!receiver) return createBatch(diff);
+    await ProductBatch.updateOne({ _id: receiver._id }, { $inc: { quantity: diff } }, { session });
+    return;
   }
-  return { created };
+
+  let extra = -diff;
+  for (const b of batches.sort(fefoSort)) {
+    if (extra <= 0) break;
+    const take = Math.min(extra, Math.max(Number(b.quantity) || 0, 0));
+    if (!take) continue;
+    await ProductBatch.updateOne({ _id: b._id }, { $inc: { quantity: -take } }, { session });
+    extra = round3b(extra - take);
+  }
+};
+
+// Setting ON korar somoy call hobe
+export const bootstrapBatches = async (storeId) => {
+  const products = await Product.find({ store: storeId, type: { $ne: 'service' } });
+  for (const product of products) {
+    await reconcileProductBatch(product);
+  }
+  return { synced: products.length };
+};
+
+// Voice/image bill: batch select kora thake na, tai FEFO te auto assign. Stock na thakle block.
+export const assignFefoBatches = async ({ storeId, items }, session = null) => {
+  const used = new Map();
+  const result = [];
+
+  const shortage = (name, available, required) =>
+    new ApiError(400, 'Insufficient batch stock', [
+      {
+        source: 'body',
+        field: 'items',
+        message: `${name}: available valid batch stock is ${available}, required ${required}. Bill cannot be created.`,
+      },
+    ]);
+
+  for (const item of items) {
+    const qty = Number(item.quantity || 0);
+
+    if (item.batch) {
+      used.set(String(item.batch), (used.get(String(item.batch)) || 0) + qty);
+      result.push(item);
+      continue;
+    }
+
+    if (!item.product) throw shortage(item.name, 0, qty);
+
+    const product = await Product.findOne({ _id: item.product, store: storeId }).session(session);
+    if (!product) throw new ApiError(404, `Product not found: ${item.name}`);
+    if (product.type === 'service') {
+      result.push(item);
+      continue;
+    }
+
+    await reconcileProductBatch(product, session);
+
+    const batches = (
+      await ProductBatch.find({ store: storeId, product: product._id, quantity: { $gt: 0 } })
+        .session(session)
+        .lean()
+    )
+      .filter((b) => !isExpired(b.expiryDate))
+      .sort(fefoSort);
+
+    let left = qty;
+    const parts = [];
+    for (const b of batches) {
+      const id = String(b._id);
+      const free = round3b(b.quantity - (used.get(id) || 0));
+      if (free <= 0) continue;
+
+      const take = Math.min(free, left);
+      used.set(id, (used.get(id) || 0) + take);
+      parts.push({ batch: b, take });
+      left = round3b(left - take);
+      if (left <= 0) break;
+    }
+
+    if (left > 0) throw shortage(item.name, round3b(qty - left), qty);
+
+    let allotted = 0;
+    parts.forEach(({ batch, take }, i) => {
+      const total =
+        i === parts.length - 1
+          ? round2(Number(item.total || 0) - allotted)
+          : round2((Number(item.total || 0) * take) / qty);
+      allotted += total;
+
+      result.push({
+        ...item,
+        quantity: take,
+        total,
+        batch: batch._id,
+        batchNo: batch.batchNo,
+        mfgDate: batch.mfgDate,
+        expiryDate: batch.expiryDate,
+      });
+    });
+  }
+
+  return result;
 };
 
 /* ───────────────────────── EXPIRY REPORT ───────────────────────── */

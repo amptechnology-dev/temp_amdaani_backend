@@ -18,8 +18,13 @@ import { Expense } from '../models/expense.model.js';
 import { Store } from '../models/store.model.js';
 import { json } from 'express';
 import { Transaction } from '../models/transaction.model.js';
-import { allocateBatchesForSale, restoreBatchesForSale, isBatchTrackingOn } from './batch.service.js';
-const NEGATIVE_STOCK_SOURCES = ['voice', 'image'];
+import {
+  allocateBatchesForSale,
+  restoreBatchesForSale,
+  isBatchTrackingOn,
+  assignFefoBatches,
+} from './batch.service.js';
+const AUTO_BILL_SOURCES = ['voice', 'image'];
 
 export const createInvoice = async (data) => {
   const { items = [] } = data;
@@ -30,52 +35,39 @@ export const createInvoice = async (data) => {
       message: 'Invoice must have at least one item',
     });
   }
-  const store = await Store.findById(data.store);
 
+  const store = await Store.findById(data.store);
   if (!store) {
-    throw new ApiError(404, 'Store not found!', {
-      source: 'body',
-      field: 'store',
-      message: 'Store data not found',
-    });
+    throw new ApiError(404, 'Store not found!', { source: 'body', field: 'store', message: 'Store data not found' });
   }
 
-  // User confirmed "continue with negative stock" on a voice / image bill.
-  const allowNegativeStock =
-    (data.allowNegativeStock === true || data.allowNegativeStock === 'true') &&
-    NEGATIVE_STOCK_SOURCES.includes(data.billingSource);
+  const batchOn = !!(store.settings?.batchTracking || store.settings?.batchNumberTracking);
+  const wantsNegative = data.allowNegativeStock === true || data.allowNegativeStock === 'true';
+  const allowNegativeStock = wantsNegative && !batchOn;
 
   const session = await mongoose.startSession();
 
   try {
     session.startTransaction();
 
-    const invoiceItems = [];
-
+    let invoiceItems = [];
     for (const item of items) {
       const productId = await findOrCreateProduct(data.store, item, session);
 
       if (productId) {
         const product = await Product.findById(productId).session(session);
-
-        if (!product) {
-          throw new ApiError(404, `Product not found: ${item.name}`);
-        }
+        if (!product) throw new ApiError(404, `Product not found: ${item.name}`);
       }
-      invoiceItems.push({
-        ...item,
-        ...(productId ? { product: productId } : {}),
-      });
+      invoiceItems.push({ ...item, ...(productId ? { product: productId } : {}) });
     }
 
-    // Stock management ON + normal bill -> block if stock is short.
-    // Stock management OFF -> assertSufficientStock returns early (no check).
+    // Batch user er voice/image bill: stock na thakle ekhanei block
+    if (batchOn && AUTO_BILL_SOURCES.includes(data.billingSource)) {
+      invoiceItems = await assignFefoBatches({ storeId: data.store, items: invoiceItems }, session);
+    }
+
     if (!allowNegativeStock) {
-      await assertSufficientStock({
-        storeId: data.store,
-        items: invoiceItems,
-        session,
-      });
+      await assertSufficientStock({ storeId: data.store, items: invoiceItems, session });
     }
 
     const customerId = await findOrCreateCustomer(
@@ -95,10 +87,9 @@ export const createInvoice = async (data) => {
       session
     );
 
-    // allowNegativeStock / billingSource are not invoice fields
     const { allowNegativeStock: _a, billingSource: _b, ...invoiceData } = data;
 
-    const invoiceDoc = {
+    const invoice = new Invoice({
       ...invoiceData,
       items: invoiceItems,
       customer: customerId,
@@ -144,9 +135,7 @@ export const createInvoice = async (data) => {
       logoUrl: store.logoUrl,
       signatureUrl: store.signatureUrl,
       isActive: store.isActive,
-    };
-
-    const invoice = new Invoice(invoiceDoc);
+    });
 
     await invoice.save({ session });
 
@@ -163,16 +152,13 @@ export const createInvoice = async (data) => {
       session
     );
 
-    // Direct SALE (no NEW_PURCHASE). Stock can go negative.
     await createupdateStockAfterSale(invoice, session, { allowNegativeStock });
     await allocateBatchesForSale(invoice, session);
 
     await session.commitTransaction();
-
     return invoice;
   } catch (error) {
     await session.abortTransaction();
-
     throw handleDuplicateKeyError(error) || error;
   } finally {
     await session.endSession();
@@ -199,6 +185,10 @@ export const updateInvoice = async (invoiceId, data, user = null) => {
 
     const invoice = await Invoice.findById(invoiceId).session(session);
     if (!invoice) throw new ApiError(404, 'Invoice not found');
+
+    const allowNegativeStock =
+      (data.allowNegativeStock === true || data.allowNegativeStock === 'true') &&
+      !(await isBatchTrackingOn(invoice.store, session));
 
     if (invoice.isLocked) {
       throw new ApiError(400, 'Invoice created from a Proforma Invoice cannot be edited.');
@@ -256,12 +246,14 @@ export const updateInvoice = async (invoiceId, data, user = null) => {
       }
     }
 
-    await assertSufficientStock({
-      storeId: invoice.store,
-      items: invoiceItems,
-      session,
-      alreadyReserved,
-    });
+    if (!allowNegativeStock) {
+      await assertSufficientStock({
+        storeId: invoice.store,
+        items: invoiceItems,
+        session,
+        alreadyReserved,
+      });
+    }
 
     // --- Step 2: Update or re-link customer ---
     const customerId = await findOrCreateCustomer(
@@ -336,8 +328,9 @@ export const updateInvoice = async (invoiceId, data, user = null) => {
       );
     }
 
-    // --- Step 7: Apply new stock ---
-    await updateStockAfterSale({ ...data, _id: invoice._id, items: invoiceItems }, session);
+    await createupdateStockAfterSale({ ...data, _id: invoice._id, items: invoiceItems }, session, {
+      allowNegativeStock,
+    });
     await allocateBatchesForSale(invoice, session);
 
     await session.commitTransaction();

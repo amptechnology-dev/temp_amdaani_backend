@@ -4,7 +4,7 @@ import { Product } from '../models/product.model.js';
 import { Store } from '../models/store.model.js';
 import { ApiError } from '../utils/responseHandler.js';
 import { runWithAiCredit, MAX_AUDIO_SECONDS } from './aiCredit.service.js';
-
+import { reconcileProductBatch } from './batch.service.js';
 // ======================================================================
 // Numbers
 // ======================================================================
@@ -418,7 +418,7 @@ const matchParty = (parties, name) => {
 const loadProducts = (storeId) =>
   Product.find({ store: storeId, status: 'active' })
     .select(
-      'name hsn unit mrp currentStock sellingPrice costPrice gstRate purchaseGstRate isTaxInclusive isPurchaseTaxInclusive ' +
+      'name type hsn unit mrp currentStock sellingPrice costPrice gstRate purchaseGstRate isTaxInclusive isPurchaseTaxInclusive ' +
         'discountType discountPercentage discountPrice purchaseDiscount purchaseDiscountType purchaseDiscountPercentage'
     )
     .lean();
@@ -521,6 +521,7 @@ const createVoiceProduct = async ({ kind, store, userId, name, price, unit, gst 
       tags: ['voice-created'], // easy to find and review later
       financialYearStocks: fy ? [{ financialYear: fy, stock: 0, value: 0 }] : [],
     });
+    await reconcileProductBatch(doc);
     return { product: doc.toObject(), created: true };
   } catch (err) {
     // same name already exists (unique index on store + name)
@@ -646,6 +647,13 @@ export const resolveItems = async ({ kind, store, userId, products, rows, cancel
     // ============ not found: save it as a new product (opening stock is always 0) ============
     unit = unit || DEFAULT_UNIT; // no unit said -> counted in Piece
     const gst = saidGst !== null ? saidGst : withTax ? DEFAULT_GST : 0;
+    // Batch/barcode stores: never auto-create a product from a voice/image SALE bill
+    const batchStore = !!(store.settings?.batchTracking || store.settings?.batchNumberTracking);
+    if (kind === 'sale' && batchStore) {
+      warnings.push(`"${name}" is not in products. Please add the item with a batch first.`);
+      addLine(lines, `new:${clean(name)}|${clean(unit)}`, { p: null, name, qty, price, unit, gst, isNew: true });
+      continue;
+    }
     const notes = [
       price ? '' : 'price not said, 0 saved, please set the price',
       !spoken.unit ? `unit not said, ${DEFAULT_UNIT} used` : spoken.custom ? `unit "${unit}" used as said` : '',

@@ -22,6 +22,7 @@ import {
   assertBatchNoFormat,
   normalizeFormBatches,
   syncFormBatches,
+  reconcileProductBatch
 } from './batch.service.js';
 
 export const createProduct = async (data, session = null) => {
@@ -33,30 +34,34 @@ export const createProduct = async (data, session = null) => {
       batchNo,
       mfgDate,
       expiryDate,
-      barcodeGenerated, // ager client pathale ignore hobe
+      barcodeGenerated, // ignore
       batches,
       ...productData
     } = data;
 
     const store = await Store.findById(productData.store).session(session);
-    if (!store) throw new Error('Store not found');
+    if (!store) throw new ApiError(404, 'Store not found');
 
     const currentFY = store.currentFinancialYear;
-    if (!currentFY) throw new Error('Current financial year not found');
+    if (!currentFY) throw new ApiError(400, 'Current financial year not found');
 
     const isService = productData.type === 'service';
     const barcodeOn = !!store.settings?.batchTracking;
-    const batchOn = !isService && (!!store.settings?.batchTracking || !!store.settings?.batchNumberTracking);
+    const batchOn = !isService && (barcodeOn || !!store.settings?.batchNumberTracking);
     const code = String(barcode || '').trim();
 
-    // user batch add korle tobei batch mode
-    const useBatches = batchOn && Array.isArray(batches) && batches.length > 0;
+    // Batch/barcode ON thakle batch mandatory
+    if (batchOn && !(Array.isArray(batches) && batches.length)) {
+      throw new ApiError(400, 'Batch is required', [
+        { source: 'body', field: 'batches', message: 'Please add at least one batch for this item' },
+      ]);
+    }
+
     let batchRows = [];
     let qty = 0;
     let stockValue = 0;
-    let finalBatchNo = '';
 
-    if (useBatches) {
+    if (batchOn) {
       batchRows = normalizeFormBatches(batches, {
         gstRate: productData.gstRate,
         purchaseGstRate: productData.purchaseGstRate,
@@ -64,14 +69,11 @@ export const createProduct = async (data, session = null) => {
       });
       qty = batchRows.reduce((s, r) => s + r.quantity, 0);
       stockValue = Number(batchRows.reduce((s, r) => s + r.quantity * r.purchaseRate, 0).toFixed(2));
-    } else {
-      qty = isService ? 0 : Number(openingStock) || 0;
-      stockValue = isService ? 0 : Number(value) || 0;
-      finalBatchNo = String(batchNo || '').trim(); // auto generate hobe na
-      if (batchOn) {
-        assertValidDates(mfgDate, expiryDate, productData.name);
-        assertBatchNoFormat(finalBatchNo, productData.name);
-      }
+    } else if (!isService) {
+      qty = Number(openingStock) || 0;
+      stockValue = Number(value) || 0;
+      assertValidDates(mfgDate, expiryDate, productData.name);
+      assertBatchNoFormat(String(batchNo || '').trim(), productData.name);
     }
 
     if (barcodeOn && code) {
@@ -83,42 +85,34 @@ export const createProduct = async (data, session = null) => {
     productData.currentStock = qty;
 
     const product = new Product(productData);
-    const saveData = await product.save(session ? { session } : undefined);
+    const saved = await product.save(session ? { session } : undefined);
 
     if (!isService) {
-      const stockTransaction = new StockTransaction({
-        product: saveData._id,
-        store: product.store,
-        date: product.createdAt,
+      await new StockTransaction({
+        product: saved._id,
+        store: saved.store,
+        date: saved.createdAt,
         transactionType: StockTransactionType.OPENINGSTOCK,
         quantity: qty,
         direction: 'IN',
         rate: qty > 0 ? stockValue / qty : 0,
         totalAmount: Number(stockValue.toFixed(2)),
+      }).save({ session });
+    }
+
+    if (batchOn) {
+      await syncFormBatches({ store: store._id, product: saved._id, rows: batchRows }, session);
+    } else if (!isService) {
+      // setting OFF holeo default batch toiri hobe
+      await reconcileProductBatch(saved, session, {
+        batchNo,
+        mfgDate,
+        expiryDate,
+        purchaseRate: qty > 0 ? stockValue / qty : (saved.costPrice ?? 0),
       });
-      await stockTransaction.save({ session });
     }
 
-    if (useBatches) {
-      if (batchRows.length) {
-        await syncFormBatches({ store: store._id, product: saveData._id, rows: batchRows }, session);
-      }
-    } else if (batchOn && finalBatchNo) {
-      await upsertOpeningBatch(
-        {
-          store: store._id,
-          product: saveData._id,
-          batchNo: finalBatchNo,
-          mfgDate,
-          expiryDate,
-          quantityDelta: qty,
-          rate: qty > 0 ? stockValue / qty : 0,
-        },
-        session
-      );
-    }
-
-    return saveData;
+    return saved;
   } catch (error) {
     handleDuplicateKeyError(error, Product);
     throw error;
@@ -205,12 +199,16 @@ export const getProductById = async (id) => {
   };
   delete product.financialYearStocks;
 
-  // ✅ NEW: opening batch details for the edit form
-  const openingBatch = await ProductBatch.findOne({ store: product.store, product: product._id, isOpening: true })
-    .select('batchNo mfgDate expiryDate quantity')
-    .lean();
+  const findBatches = () =>
+    ProductBatch.find({ store: product.store, product: product._id }).sort({ createdAt: 1 }).lean();
 
-  const batches = await ProductBatch.find({ store: product.store, product: product._id }).sort({ createdAt: 1 }).lean();
+  let batches = await findBatches();
+  if (!batches.length && product.type !== 'service' && (await isBatchTrackingOn(product.store))) {
+    await reconcileProductBatch(product);
+    batches = await findBatches();
+  }
+
+  const openingBatch = batches.find((b) => b.isOpening) || null;
 
   return { ...product, financialYearStock, openingBatch, batches };
 };

@@ -49,11 +49,23 @@ export const updateQuotation = async (id, data, store) => {
 
 export const approveQuotation = async (id, user) => {
   const q = await Quotation.findOneAndUpdate(
-    { _id: id, store: user.store, status: 'pending' },
+    {
+      _id: id,
+      store: user.store,
+      status: { $in: ['pending', null] },
+      isInvoiceCreated: { $ne: true },
+    },
     { $set: { status: 'approved', approvedBy: user._id, approvedAt: new Date() } },
     { new: true }
   );
-  if (!q) throw new ApiError(400, 'Only pending quotations can be approved');
+
+  if (!q) {
+    const existing = await Quotation.findOne({ _id: id, store: user.store }).lean();
+    if (!existing) throw new ApiError(404, 'Quotation not found');
+    if (existing.status === 'approved') throw new ApiError(400, 'Quotation is already approved');
+    throw new ApiError(400, 'Invoiced quotation cannot be approved');
+  }
+
   return q;
 };
 

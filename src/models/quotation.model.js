@@ -33,7 +33,7 @@ const quotationSchema = new mongoose.Schema(
     validTill: Date,
     items: [itemSchema],
     grandTotal: { type: Number, default: 0 },
-    status: { type: String, enum: ['pending', 'approved', 'invoiced'] },
+    status: { type: String, enum: ['pending', 'approved', 'invoiced'], default: 'pending' },
     proformaNumber: String,
     proformaAt: Date,
     proformaBy: { type: ObjectId, ref: 'User' },

@@ -13,7 +13,7 @@ import { roles } from '../config/roles.js';
 import { Invoice } from '../models/invoice.model.js';
 import { Purchase } from '../models/purchase.model.js';
 import { parseTimestampRange } from '../utils/dateRange.js';
-import { buildVoiceDraft, buildImageDraft } from '../services/voiceInvoice.service.js';
+import { buildVoiceDraft, buildImageDraft, editVoiceDraft } from '../services/voiceInvoice.service.js';
 import { resolveVoiceNavigation } from '../services/voiceNavigation.service.js';
 import { getCurrentSubscription } from '../services/subscription.services.js';
 import { getAiCreditSummary, MAX_AUDIO_SECONDS } from '../services/aiCredit.service.js';
@@ -871,6 +871,23 @@ export const parseImageInvoice = expressAsyncHandler(async (req, res) => {
 
   const draft = await buildImageDraft(req.user.store, req.user.id, req.file, req.subscription);
   return new ApiResponse(200, draft, 'Draft ready').send(res);
+});
+
+export const editVoiceInvoice = expressAsyncHandler(async (req, res) => {
+  if (!req.file?.buffer?.length) throw new ApiError(400, 'Audio file is required (field name: audio)');
+  if (!req.body?.draft) throw new ApiError(400, 'Draft is required (field name: draft)');
+
+  if (process.env.VOICE_AUTH_FOR_BILLING === 'true') {
+    await assertVoiceOwner({
+      userId: req.user.id,
+      file: req.file,
+      maxSeconds: MAX_AUDIO_SECONDS,
+      purpose: 'voice billing',
+    });
+  }
+
+  const draft = await editVoiceDraft(req.user.store, req.user.id, req.file, req.subscription, req.body.draft);
+  return new ApiResponse(200, draft, 'Draft updated').send(res);
 });
 
 export const getAiCredit = expressAsyncHandler(async (req, res) => {

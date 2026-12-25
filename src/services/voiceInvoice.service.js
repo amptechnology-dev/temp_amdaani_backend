@@ -1,16 +1,25 @@
 import { Invoice } from '../models/invoice.model.js';
 import { Customer } from '../models/customer.model.js';
+import { ApiError } from '../utils/responseHandler.js';
 import {
   PAYMENT_METHODS,
   PAYMENT_TYPES,
+  DEFAULT_GST,
   round2,
   round3,
+  round4,
+  positive,
+  clean,
   fyCode,
   convertQty,
   productUnit,
   sameUnit,
+  spokenUnit,
+  readGst,
+  readTaxMode,
   loadContext,
   askAI,
+  buildEditPrompt,
   resolveItems,
   resolveParty,
   partyInfo,
@@ -86,48 +95,25 @@ const applyStockLimits = (store, lines) => {
   return { lines, issues, warnings };
 };
 
-// ======================================================================
-// Invoice
-// ======================================================================
 const assembleInvoice = async (store, lines, meta, warnings) => {
   const items = [];
   let subTotal = 0;
   let gstTotal = 0;
 
-  for (const { p, name, qty, price: spokenPrice, unit, gst, isNew } of lines) {
-    // ---- a new product that could not be saved: keep it as a plain item ----
-    if (!p) {
-      const price = spokenPrice ?? 0;
-      const total = round2(price * qty * (1 + gst / 100));
-      subTotal += total;
-      gstTotal += total - total / (1 + gst / 100);
+  for (const line of lines) {
+    const { p, name, qty, unit, gst, isNew, taxMode } = line;
+    const spokenPrice = line.price;
+    const price = spokenPrice ?? Number(p?.sellingPrice || 0);
+    const inclusive = taxMode ? taxMode === 'inclusive' : Boolean(p?.isTaxInclusive);
 
-      items.push({
-        product: null,
-        productId: null,
-        isNewProduct: true,
-        name,
-        hsn: '',
-        unit,
-        mrp: null,
-        sellingPrice: price,
-        gstRate: gst,
-        isTaxInclusive: false,
-        quantity: qty,
-        discount: 0,
-        total,
-      });
-      continue;
-    }
+    const productDiscount =
+      spokenPrice != null || !p
+        ? 0
+        : p.discountType === 'percentage'
+          ? (price * Number(p.discountPercentage || 0)) / 100
+          : Number(p.discountPrice || 0);
+    const discount = line.discount ?? productDiscount;
 
-    // ---- product in the database (existing, or just saved from the voice / image) ----
-    const price = spokenPrice ?? Number(p.sellingPrice || 0);
-    const inclusive = Boolean(p.isTaxInclusive);
-    const discount = spokenPrice
-      ? 0
-      : p.discountType === 'percentage'
-        ? (price * Number(p.discountPercentage || 0)) / 100
-        : Number(p.discountPrice || 0);
     const net = Math.max(0, price - discount) * qty;
     const total = round2(inclusive ? net : net * (1 + gst / 100));
 
@@ -135,13 +121,13 @@ const assembleInvoice = async (store, lines, meta, warnings) => {
     gstTotal += total - total / (1 + gst / 100);
 
     items.push({
-      product: String(p._id),
-      productId: String(p._id),
-      isNewProduct: Boolean(isNew),
-      name: p.name,
-      hsn: p.hsn || '',
+      product: p ? String(p._id) : null,
+      productId: p ? String(p._id) : null,
+      isNewProduct: p ? Boolean(isNew) : true,
+      name: p ? p.name : name,
+      hsn: p?.hsn || '',
       unit,
-      mrp: p.mrp || null,
+      mrp: p?.mrp || null,
       sellingPrice: price,
       gstRate: gst,
       isTaxInclusive: inclusive,
@@ -180,21 +166,38 @@ const assembleInvoice = async (store, lines, meta, warnings) => {
   };
 };
 
+const stockInfo = (store, stock) => ({
+  stockManagement: Boolean(store.settings?.stockManagement),
+  stockIssues: stock.issues,
+  stockBlocked: isBatchStore(store) && stock.issues.length > 0,
+  needsStockConfirmation: !isBatchStore(store) && stock.issues.length > 0,
+});
+
+const newProductsFrom = (lines) =>
+  lines
+    .filter((l) => l.isNew)
+    .map((l) => ({
+      productId: l.p ? String(l.p._id) : null,
+      name: l.name,
+      quantity: l.qty,
+      unit: l.unit,
+      price: l.price || null,
+    }));
+
 const draftFromAI = async (store, userId, products, customers, ai) => {
-  const { lines, warnings } = await resolveItems({
+  const { lines, warnings, pendingItems } = await resolveItems({
     kind: 'sale',
     store,
     userId,
     products,
     rows: ai.items,
     cancelled: ai.cancelledItems,
+    orderTaxMode: ai.orderTaxMode,
   });
 
-  // stock management ON: nothing is removed from the bill, short stock is only reported
   const stock = applyStockLimits(store, lines);
   warnings.push(...stock.warnings);
 
-  // customer said in the order: existing one is used, otherwise a new one is saved
   const found = await resolveParty({
     Model: Customer,
     label: 'customer',
@@ -217,26 +220,14 @@ const draftFromAI = async (store, userId, products, customers, ai) => {
   };
 
   const invoice = await assembleInvoice(store, stock.lines, meta, warnings);
-  if (!invoice.items.length) warnings.push('No product understood. Please try again.');
+  if (!invoice.items.length && !pendingItems.length) warnings.push('No product understood. Please try again.');
 
   return {
     meta,
     customer: partyInfo(found),
-    // a new product is always saved with 0 stock, even when it is not on the bill yet
-    newProducts: lines
-      .filter((l) => l.isNew)
-      .map((l) => ({
-        productId: l.p ? String(l.p._id) : null,
-        name: l.name,
-        quantity: l.qty,
-        unit: l.unit,
-        price: l.price || null,
-      })),
-    stockManagement: Boolean(store.settings?.stockManagement),
-    stockIssues: stock.issues,
-    // true -> show stockIssues[].message; if the user says yes, create the invoice with allowNegativeStock: true
-    stockBlocked: isBatchStore(store) && stock.issues.length > 0,
-    needsStockConfirmation: !isBatchStore(store) && stock.issues.length > 0,
+    newProducts: newProductsFrom(lines),
+    pendingItems,
+    ...stockInfo(store, stock),
     warnings,
     invoice,
   };
@@ -278,4 +269,257 @@ export const buildImageDraft = async (storeId, userId, file, subscription) => {
 
   const draft = await draftFromAI(store, userId, products, parties, ai);
   return { extractedText: String(ai.extractedText || ''), ...draft, aiBilling: billing };
+};
+
+// ======================================================================
+// Voice edit of an existing draft
+// ======================================================================
+const parseDraft = (raw) => {
+  let body;
+  try {
+    body = typeof raw === 'string' ? JSON.parse(raw) : raw;
+  } catch {
+    throw new ApiError(400, 'Invalid draft JSON');
+  }
+
+  // accepts the full API response or only its "data" object
+  const draft = body?.data?.invoice ? body.data : body;
+
+  const items = draft?.invoice?.items;
+  if (!Array.isArray(items) || items.length > 100) {
+    throw new ApiError(400, 'draft.invoice.items is required');
+  }
+  return draft;
+};
+
+const linesFromDraft = (items, products) =>
+  items.map((item) => ({
+    p: products.find((p) => String(p._id) === String(item.product || item.productId)) || null,
+    name: String(item.name || ''),
+    qty: Number(item.quantity) || 1,
+    price: Number(item.sellingPrice) || 0,
+    unit: item.unit,
+    gst: Number(item.gstRate) || 0,
+    isNew: Boolean(item.isNewProduct),
+    taxMode: item.isTaxInclusive ? 'inclusive' : 'exclusive',
+    discount: Number(item.discount) || 0,
+  }));
+
+const nameHas = (fullName, said) => {
+  const words = clean(said).split(' ').filter(Boolean);
+  const target = clean(fullName);
+  return words.length > 0 && words.every((w) => target.includes(w));
+};
+
+const findTarget = (lines, op) => {
+  const byNumber = lines[Number(op.line) - 1];
+  if (byNumber) return byNumber;
+
+  const found = lines.filter((l) => !l.removed && nameHas(l.name, op.spokenName || op.name));
+  return found.length === 1 ? found[0] : null;
+};
+
+const applyUpdate = (line, op, warnings) => {
+  const newQty = positive(op.quantity);
+  const price = positive(op.price);
+  const lineTotal = positive(op.lineTotal);
+  const { unit } = spokenUnit(op.unit);
+
+  if (unit && !sameUnit(unit, line.unit)) {
+    const factor = convertQty(1000, unit, line.unit);
+    if (factor) {
+      const ratio = factor / 1000; // one new unit expressed in old units
+      line.price = round4(line.price * ratio);
+      line.discount = round4(line.discount * ratio);
+      if (!newQty) line.qty = round3(line.qty / ratio);
+    } else if (!price && !lineTotal) {
+      warnings.push(`"${line.name}": unit changed to ${unit}, please check the price`);
+    }
+    line.unit = unit;
+  }
+
+  if (newQty) line.qty = newQty;
+  else if (Number(op.quantityChange)) line.qty = round3(line.qty + Number(op.quantityChange));
+
+  if (line.qty <= 0) {
+    line.removed = true;
+    return;
+  }
+
+  if (price || lineTotal) {
+    line.price = price || round4(lineTotal / line.qty);
+    line.discount = 0;
+  }
+
+  const gst = readGst(op.gstRate, line.name, warnings);
+  if (gst !== null) line.gst = gst;
+
+  const taxMode = readTaxMode(op.taxMode);
+  if (taxMode) line.taxMode = taxMode;
+};
+
+const effectiveTaxMode = (line) => line.taxMode || (line.p?.isTaxInclusive ? 'inclusive' : 'exclusive');
+
+const mergeAdded = (lines, added) => {
+  for (const next of added) {
+    const same = lines.find(
+      (l) =>
+        !l.removed &&
+        l.p &&
+        next.p &&
+        String(l.p._id) === String(next.p._id) &&
+        sameUnit(l.unit, next.unit) &&
+        effectiveTaxMode(l) === effectiveTaxMode(next)
+    );
+
+    if (!same) {
+      lines.push(next);
+      continue;
+    }
+    same.qty = round3(same.qty + next.qty);
+    if (next.price) {
+      same.price = next.price;
+      same.discount = 0;
+    }
+  }
+};
+
+export const editVoiceDraft = async (storeId, userId, file, subscription, rawDraft) => {
+  const draft = parseDraft(rawDraft);
+  const current = draft.invoice;
+  const { store, products, parties } = await loadContext(storeId, Customer);
+
+  const lines = linesFromDraft(current.items, products);
+  let pendingItems = Array.isArray(draft.pendingItems) ? draft.pendingItems.slice(0, 30) : [];
+
+  const { ai, billing } = await askAI({
+    source: 'audio',
+    kind: 'sale',
+    storeId,
+    userId,
+    subscription,
+    file,
+    products,
+    parties,
+    systemPrompt: buildEditPrompt({ lines, pendingItems, products, parties }),
+    userText: 'Return the edit operations for this audio as JSON.',
+  });
+
+  const operations = Array.isArray(ai.operations) ? ai.operations : [];
+  const warnings = [];
+  const additions = [];
+
+  for (const op of operations) {
+    if (op.action === 'add') {
+      additions.push(op);
+      continue;
+    }
+    if (op.action !== 'update' && op.action !== 'remove') continue;
+
+    const said = op.spokenName || op.name;
+    const target = findTarget(lines, op);
+
+    if (!target) {
+      const before = pendingItems.length;
+      if (op.action === 'remove') pendingItems = pendingItems.filter((p) => !nameHas(p.name, said));
+      if (before === pendingItems.length) {
+        warnings.push(`Could not identify "${said || 'item'}" on the bill, say the full name`);
+      }
+      continue;
+    }
+
+    if (op.action === 'remove') target.removed = true;
+    else applyUpdate(target, op, warnings);
+  }
+
+  const orderTaxMode = readTaxMode(ai.orderTaxMode);
+  if (orderTaxMode) {
+    lines.forEach((l) => {
+      l.taxMode = orderTaxMode;
+      if (!l.gst) {
+        l.gst = Number(l.p?.gstRate) || DEFAULT_GST;
+        warnings.push(`"${l.name}": GST ${l.gst}% used because tax was mentioned`);
+      }
+    });
+  }
+
+  const added = await resolveItems({
+    kind: 'sale',
+    store,
+    userId,
+    products,
+    rows: additions,
+    orderTaxMode,
+  });
+  warnings.push(...added.warnings);
+  mergeAdded(lines, added.lines);
+
+  const addedIds = new Set(added.lines.filter((l) => l.p).map((l) => String(l.p._id)));
+  pendingItems = [
+    ...pendingItems.filter((p) => !(p.candidates || []).some((c) => addedIds.has(c.productId))),
+    ...added.pendingItems,
+  ];
+
+  const activeLines = lines.filter((l) => !l.removed);
+  const stock = applyStockLimits(store, activeLines);
+  warnings.push(...stock.warnings);
+
+  let found = null;
+  if (ai.partyName || ai.partyMobile) {
+    found = await resolveParty({
+      Model: Customer,
+      label: 'customer',
+      store,
+      userId,
+      parties,
+      said: {
+        name: ai.partyName || current.customerName,
+        mobile: ai.partyMobile,
+        address: ai.partyAddress,
+        gstNumber: ai.partyGstNumber,
+      },
+      warnings,
+    });
+  }
+
+  const oldType =
+    current.paymentStatus === 'unpaid' ? 'unpaid' : current.paymentStatus === 'partial' ? 'partial' : 'full';
+  const newType = PAYMENT_TYPES.includes(ai.paymentType)
+    ? ai.paymentType
+    : positive(ai.paidAmount)
+      ? 'partial'
+      : null;
+
+  const meta = {
+    customerId: found ? (found.party ? String(found.party._id) : null) : current.customer,
+    customerName: found ? found.name : current.customerName || '',
+    customerMobile: found ? found.mobile : current.customerMobile || '',
+    customerAddress: found ? found.address : ai.partyAddress || current.customerAddress || '',
+    customerGstNumber: found ? found.gstNumber : ai.partyGstNumber || current.customerGstNumber || '',
+    paymentMethod: PAYMENT_METHODS.includes(ai.paymentMethod) ? ai.paymentMethod : current.paymentMethod || 'cash',
+    paymentType: newType || oldType,
+    paidAmount: newType ? ai.paidAmount : current.amountPaid,
+  };
+
+  const assembled = await assembleInvoice(store, activeLines, meta, warnings);
+  if (!operations.length && !ai.partyName && !ai.partyMobile && !ai.paymentMethod && !newType && !orderTaxMode) {
+    warnings.push('No change understood. Please try again.');
+  }
+
+  return {
+    transcript: String(ai.transcript || ''),
+    meta,
+    customer: found ? partyInfo(found) : draft.customer || null,
+    newProducts: newProductsFrom(activeLines),
+    pendingItems,
+    ...stockInfo(store, stock),
+    warnings,
+    invoice: {
+      ...current,
+      ...assembled,
+      invoiceNumber: current.invoiceNumber || assembled.invoiceNumber,
+      isIgst: Boolean(current.isIgst),
+    },
+    aiBilling: billing,
+  };
 };

@@ -29,24 +29,31 @@ const assemblePurchase = async (store, lines, meta, warnings) => {
   let subTotal = 0;
   let gstTotal = 0;
 
-  for (const { p, name, qty, price: spokenPrice, unit, gst, isNew } of lines) {
+  for (const { p, name, qty, price: spokenPrice, unit, gst, isNew, taxMode } of lines) {
     // purchase items need a real product, so an unsaved one is left out
     if (!p) {
       warnings.push(`"${name}" could not be saved as a product, left out of the purchase`);
       continue;
     }
 
+    const hasSpokenPrice = spokenPrice != null;
     const rate = spokenPrice ?? Number(p.costPrice || 0); // purchase rate of ONE unit
-    const inclusive = Boolean(p.isPurchaseTaxInclusive);
-    const discount = spokenPrice
+    // what the speaker said wins over the product setting
+    const inclusive = taxMode ? taxMode === 'inclusive' : Boolean(p.isPurchaseTaxInclusive);
+
+    // a spoken rate is final, so the product's saved discount is not applied on it
+    const discountType = hasSpokenPrice ? 'amount' : p.purchaseDiscountType || 'amount';
+    const discountPercentage =
+      !hasSpokenPrice && discountType === 'percentage' ? Number(p.purchaseDiscountPercentage || 0) : 0;
+    const discount = hasSpokenPrice
       ? 0
-      : p.purchaseDiscountType === 'percentage'
-        ? (rate * Number(p.purchaseDiscountPercentage || 0)) / 100
+      : discountType === 'percentage'
+        ? (rate * discountPercentage) / 100
         : Number(p.purchaseDiscount || 0);
 
     const net = Math.max(0, rate - discount) * qty;
     const taxable = inclusive ? net / (1 + gst / 100) : net;
-    const gstAmount = (taxable * gst) / 100;
+    const gstAmount = inclusive ? net - taxable : (taxable * gst) / 100;
     const total = round2(inclusive ? net : net + gstAmount);
 
     subTotal += total;
@@ -67,8 +74,8 @@ const assemblePurchase = async (store, lines, meta, warnings) => {
       mrp: p.mrp || 0,
       quantity: qty,
       purchaseDiscount: round2(discount),
-      purchaseDiscountType: p.purchaseDiscountType,
-      purchaseDiscountPercentage: Number(p.purchaseDiscountPercentage || 0),
+      purchaseDiscountType: discountType,
+      purchaseDiscountPercentage: discountPercentage,
       sellingPrice: Number(p.sellingPrice || 0),
       taxableValue: round2(taxable),
       gstAmount: round2(gstAmount),
@@ -112,13 +119,14 @@ const assemblePurchase = async (store, lines, meta, warnings) => {
 // AI JSON -> purchase draft (audio and image)
 // ======================================================================
 const draftFromAI = async (store, userId, products, vendors, ai) => {
-  const { lines, warnings } = await resolveItems({
+  const { lines, warnings, pendingItems } = await resolveItems({
     kind: 'purchase',
     store,
     userId,
     products,
     rows: ai.items,
     cancelled: ai.cancelledItems,
+    orderTaxMode: ai.orderTaxMode,
   });
 
   // vendor said in the order: existing one is used, otherwise a new one is saved
@@ -146,7 +154,9 @@ const draftFromAI = async (store, userId, products, vendors, ai) => {
   };
 
   const purchase = await assemblePurchase(store, lines, meta, warnings);
-  if (!purchase.items.length) warnings.push('No product understood. Please try again.');
+  if (!purchase.items.length && !pendingItems.length) {
+    warnings.push('No product understood. Please try again.');
+  }
 
   return {
     meta,
@@ -154,6 +164,7 @@ const draftFromAI = async (store, userId, products, vendors, ai) => {
     newProducts: purchase.items
       .filter((i) => i.isNewProduct)
       .map((i) => ({ productId: i.productId, name: i.name, quantity: i.quantity, unit: i.unit, rate: i.rate || null })),
+    pendingItems,
     warnings,
     purchase,
   };
@@ -163,18 +174,30 @@ const draftFromAI = async (store, userId, products, vendors, ai) => {
 // Exports used by the controller
 // file = multer file { buffer, mimetype, originalname, size }
 // ======================================================================
-export const buildPurchaseVoiceDraft = async (storeId, userId, file, subscription) => {
+const buildDraft = async (source, storeId, userId, file, subscription) => {
   const { store, products, parties } = await loadContext(storeId, Vendor);
-  const { ai, billing } = await askAI({ source: 'audio', kind: 'purchase', storeId, userId, subscription, file, products, parties });
+  const { ai, billing } = await askAI({
+    source,
+    kind: 'purchase',
+    storeId,
+    userId,
+    subscription,
+    file,
+    products,
+    parties,
+  });
 
   const draft = await draftFromAI(store, userId, products, parties, ai);
-  return { transcript: String(ai.transcript || ''), ...draft, aiBilling: billing };
+  const heard =
+    source === 'audio'
+      ? { transcript: String(ai.transcript || '') }
+      : { extractedText: String(ai.extractedText || '') };
+
+  return { ...heard, ...draft, aiBilling: billing };
 };
 
-export const buildPurchaseImageDraft = async (storeId, userId, file, subscription) => {
-  const { store, products, parties } = await loadContext(storeId, Vendor);
-  const { ai, billing } = await askAI({ source: 'image', kind: 'purchase', storeId, userId, subscription, file, products, parties });
+export const buildPurchaseVoiceDraft = (storeId, userId, file, subscription) =>
+  buildDraft('audio', storeId, userId, file, subscription);
 
-  const draft = await draftFromAI(store, userId, products, parties, ai);
-  return { extractedText: String(ai.extractedText || ''), ...draft, aiBilling: billing };
-};
+export const buildPurchaseImageDraft = (storeId, userId, file, subscription) =>
+  buildDraft('image', storeId, userId, file, subscription);

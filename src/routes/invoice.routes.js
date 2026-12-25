@@ -30,6 +30,7 @@ router.route('/id/:id').get(invoiceController.getInvoiceById).put(invoiceControl
 router.route('/last').get(invoiceController.getLastInvoice);
 router.get('/ai-credit', invoiceController.getAiCredit);
 router.post('/voice-parse', checkActiveSubscription, upload.single('audio'), invoiceController.parseVoiceInvoice);
+router.post('/voice-edit', checkActiveSubscription, upload.single('audio'), invoiceController.editVoiceInvoice);
 router.post('/image-parse', checkActiveSubscription, imageUpload.single('image'), invoiceController.parseImageInvoice);
 router.get('/product-wise', requireFeature('reports'), invoiceController.getProductWiseInvoices);
 router.get('/gst-sales-report', requireFeature('reports'), invoiceController.getGstSalesReport);

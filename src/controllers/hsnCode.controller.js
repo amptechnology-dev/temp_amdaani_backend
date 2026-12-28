@@ -15,7 +15,7 @@ export const getHsnCodeByCode = expressAsyncHandler(async (req, res) => {
   return new ApiResponse(200, hsnCode, 'HsnCode fetched successfully!').send(res);
 });
 export const updateHsnCode = expressAsyncHandler(async (req, res) => {
-  const hsnCode = await hsnCodeService.updateHsnCodeById(req.params.id, req.body);
+  const hsnCode = await hsnCodeService.updateHsnCodeById(req.params.id, req.user.store, req.body);
   if (!hsnCode) {
     throw new ApiError(404, 'HsnCode not found!', [{ source: 'params', field: 'id', message: 'HsnCode not found' }]);
   }

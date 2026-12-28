@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import { ProductBatch } from '../models/productBatch.model.js';
 import { Product } from '../models/product.model.js';
+import { Purchase } from '../models/purchase.model.js';
 import { Store } from '../models/store.model.js';
 import { ApiError } from '../utils/responseHandler.js';
 
@@ -116,6 +117,50 @@ export const assertBatchNoFree = async (storeId, productId, batchNo, excludeId =
     throw new ApiError(409, 'Batch number already exists', [
       { source: 'body', field: 'batchNo', message: `Batch number ${batchNo} already exists for this product` },
     ]);
+  }
+};
+
+// purchases look up their stock by batch number, so a rename must reach them too
+const renameBatchInPurchases = ({ store, product, from, to }, session = null) =>
+  Purchase.updateMany(
+    { store, items: { $elemMatch: { product, batchNo: from } } },
+    { $set: { 'items.$[line].batchNo': to } },
+    { arrayFilters: [{ 'line.product': oid(product), 'line.batchNo': from }], session }
+  );
+
+export const renameBatchesForPurchaseEdit = async (purchase, newItems, session = null) => {
+  if (!(await isBatchTrackingOn(purchase.store, session))) return;
+
+  const renamed = new Map();
+
+  for (const item of newItems || []) {
+    const from = clean(item.renameFromBatchNo);
+    const to = clean(item.batchNo);
+    if (!item.product || !from || !to || from === to) continue;
+
+    const key = `${item.product}|${from}`;
+    if (renamed.get(key) === to) continue;
+    if (renamed.has(key)) {
+      throw new ApiError(400, `${item.name}: batch ${from} cannot be renamed to two different numbers`);
+    }
+    assertBatchNoFormat(to, item.name);
+
+    const batch = await ProductBatch.findOne({
+      store: purchase.store,
+      product: item.product,
+      batchNo: from,
+    }).session(session);
+    if (!batch) throw new ApiError(404, `${item.name}: batch ${from} not found`);
+
+    await assertBatchNoFree(purchase.store, item.product, to, batch._id, session);
+    await ProductBatch.updateOne({ _id: batch._id }, { $set: { batchNo: to } }, { session });
+    await renameBatchInPurchases({ store: purchase.store, product: item.product, from, to }, session);
+
+    // keep the already loaded purchase in step, so its stock is reversed from the renamed batch
+    (purchase.items || []).forEach((old) => {
+      if (String(old.product) === String(item.product) && clean(old.batchNo) === from) old.batchNo = to;
+    });
+    renamed.set(key, to);
   }
 };
 
@@ -949,6 +994,7 @@ export const syncFormBatches = async ({ store, product, rows }, session = null) 
       if (typedNo && typedNo !== cur.batchNo) {
         await assertBatchNoFree(store, product, typedNo, cur._id, session);
         $set.batchNo = typedNo;
+        await renameBatchInPurchases({ store, product, from: cur.batchNo, to: typedNo }, session);
       }
 
       const oldQty = Number(cur.quantity || 0);

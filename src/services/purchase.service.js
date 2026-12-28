@@ -17,7 +17,7 @@ import { StockTransaction } from '../models/stockTransaction.model.js';
 import { adjustProductStock, forRemoveadjustProductStock } from '../services/product.service.js';
 import { StockTransactionType } from '../config/constants.js';
 import { User } from '../models/user.model.js';
-import { applyBatchesForPurchase, reverseBatchesForPurchase } from './batch.service.js';
+import { applyBatchesForPurchase, reverseBatchesForPurchase, renameBatchesForPurchaseEdit } from './batch.service.js';
 
 const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 
@@ -200,13 +200,13 @@ export const updatePurchase = async (purchaseId, data) => {
 
       await assertPurchaseEditable(existingPurchase._id, session);
 
+      await renameBatchesForPurchaseEdit(existingPurchase, data.items, session);
       await reverseBatchesForPurchase(existingPurchase, session);
-
+      const { userId, ...updates } = data;
       const purchasePayload = {
-        ...data,
+        ...updates,
         vendor: vendorId,
       };
-
       console.log('=> existingPurchase:', JSON.stringify(existingPurchase));
 
       // Reverse using the saved purchase, before it is overwritten
@@ -323,8 +323,8 @@ export const reverseStockAfterPurchaseDelete = async (purchase, session = null) 
   }
 };
 
-export const getPurchaseById = async (id) => {
-  const purchase = await Purchase.findById(id);
+export const getPurchaseById = async (id, store) => {
+  const purchase = await Purchase.findOne({ _id: id, store });
   if (!purchase) return null;
 
   const payments = await getVendorPaymentsByPurchase(id);

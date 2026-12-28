@@ -36,7 +36,7 @@ export const updatePurchase = expressAsyncHandler(async (req, res) => {
   return new ApiResponse(200, purchase, 'Purchase updated successfully').send(res);
 });
 export const getPurchaseById = expressAsyncHandler(async (req, res) => {
-  const purchase = await purchaseService.getPurchaseById(req.params.id);
+  const purchase = await purchaseService.getPurchaseById(req.params.id, req.user.store);
   if (!purchase) {
     throw new ApiError(404, 'Purchase not found!', [{ source: 'params', field: 'id', message: 'Purchase not found' }]);
   }

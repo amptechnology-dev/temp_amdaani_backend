@@ -3,10 +3,9 @@ import { handleDuplicateKeyError } from '../utils/dbErrorHandler.js';
 
 export const createHsnCode = async (data) => {
   try {
-    const hsnCode = await HsnCode.create(data);
-    return hsnCode;
+    return await HsnCode.create(data);
   } catch (error) {
-    handleDuplicateKeyError(error, HsnCode);
+    throw handleDuplicateKeyError(error, HsnCode) || error;
   }
 };
 
@@ -18,11 +17,15 @@ export const getHsnCodeByCode = async (code) => {
   return HsnCode.findOne({ code });
 };
 
-export const updateHsnCodeById = async (id, data) => {
+export const updateHsnCodeById = async (id, store, { code, description, gstRate }) => {
   try {
-    return HsnCode.findByIdAndUpdate(id, data, { new: true, runValidators: true });
+    return await HsnCode.findOneAndUpdate(
+      { _id: id, store },
+      { code, description, gstRate },
+      { new: true, runValidators: true }
+    );
   } catch (error) {
-    handleDuplicateKeyError(error, HsnCode);
+    throw handleDuplicateKeyError(error, HsnCode) || error;
   }
 };
 

@@ -25,6 +25,7 @@ const purchaseItemSchema = yup.object().shape({
   hsn: yup.string().nullable(),
   unit: yup.string().nullable(),
   batchNo: yup.string().nullable(),
+  renameFromBatchNo: yup.string().trim().nullable(),
   expiryDate: looseDate('expiry date'),
   mfgDate: looseDate('manufacture date'),
   barcode: yup.string().trim().max(64).nullable(),

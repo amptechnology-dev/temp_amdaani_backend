@@ -328,6 +328,13 @@ const TAX_RULES = `- "withTax": true when tax / GST is mentioned for that item o
 const PAYMENT_RULES = `- paymentMethod: cash, upi, card, bank_transfer or cheque.
 - paymentType: full, partial or unpaid. "paidAmount": number only for partial payment, else null.`;
 
+const SPOKEN_PRICE_RULES = `- Spoken price rules (these override any conflicting rule above):
+- A price said by the speaker always wins over the saved price of a product. Never leave it out.
+- A number said BEFORE the product name, or with a unit or counting word (ta, ti, piece, kg), is "quantity".
+- A number said AFTER the product name with no unit and no counting word is money, even without the word taka: "mobile 20" -> quantity null, price 20.
+- Examples: "mobile 20 taka" -> price 20. "mobile 20 takay dao" -> price 20. "mobile er dam 20" -> price 20. "20 ta mobile" -> quantity 20, price null. "2 ta mobile 20 taka kore" -> quantity 2, price 20.
+- "price" and "lineTotal" must be plain numbers without currency words or symbols.`;
+
 const jsonShape = (source, kind) => {
   const head = source === 'audio' ? '"transcript":""' : '"extractedText":""';
   const bill = kind === 'purchase' ? ',"billNumber":""' : '';
@@ -350,7 +357,8 @@ ${NAME_RULES}
 ${PARTY_RULES[kind]}
 ${QTY_UNIT_PRICE_RULES}
 ${TAX_RULES}
-${PAYMENT_RULES}`;
+${PAYMENT_RULES}
+${source === 'audio' ? SPOKEN_PRICE_RULES : ''}`;
 
 const EDIT_OPERATION_JSON =
   '{"action":"add|update|remove","line":null,"name":"","spokenName":"","quantity":null,"quantityChange":null,"unit":null,"price":null,"lineTotal":null,"gstRate":null,"withTax":false,"taxMode":null}';
@@ -389,8 +397,8 @@ ${namesText(parties, MAX_PARTY_HINT)}
 
 Edit rules:
 - Return ONLY the changes that were asked. Never repeat unchanged lines.
-- "update" changes a current line.
-- Replacement ("not X, it is Y", "X na Y hobe", "X nahi Y"): return "remove" for X with its line number, and "add" for Y. Copy X's quantity, unit and taxMode into Y unless new values are said. Set Y's price only if a price is said, or if Y is not a known product (then copy X's price). "remove" deletes it. "add" adds an item that is not on the bill.
+- "update" changes a current line. "remove" deletes it. "add" adds an item that is not on the bill.
+- Replacement ("not X, it is Y", "X na Y hobe", "X nahi Y"): return "remove" for X with its line number, and "add" for Y. Copy X's quantity, unit and taxMode into Y unless new values are said. Set Y's price only if a price is said, or if Y is not a known product (then copy X's price).
 - "line": the number of the current bill line. If it is unclear which line is meant, use null.
 - "quantity": the new total quantity ("make it 3"). "quantityChange": relative change ("2 more" = 2, "1 less" = -1). Never fill both.
 - If the user picks a candidate for a waiting item, return "add" with that exact candidate as name and spokenName, and copy the waiting item's quantity, unit, price, lineTotal and taxMode unless new values are said.
@@ -398,7 +406,9 @@ Edit rules:
 ${NAME_RULES}
 ${QTY_UNIT_PRICE_RULES}
 ${TAX_RULES}
-${PAYMENT_RULES}`;
+${PAYMENT_RULES}
+${SPOKEN_PRICE_RULES}
+- If an item is already on the bill and only a price is said for it, return "update" (not "add") with "price" as the price of ONE unit. Use "lineTotal" only when the speaker says total or mot.`;
 };
 
 // ======================================================================
@@ -517,6 +527,20 @@ export const loadContext = async (storeId, PartyModel) => {
   return { store, products, parties };
 };
 
+// "20 taka" / "Rs 20" / "20" -> 20
+const readMoney = (value) => {
+  if (value === null || value === undefined || value === '') return null;
+  const found = String(value)
+    .replace(/,/g, '')
+    .match(/\d+(\.\d+)?/);
+  return found ? Number(found[0]) : null;
+};
+
+const cleanMoney = (rows) =>
+  Array.isArray(rows)
+    ? rows.map((row) => ({ ...row, price: readMoney(row.price), lineTotal: readMoney(row.lineTotal) }))
+    : rows;
+
 export const askAI = async ({
   source,
   kind,
@@ -561,6 +585,10 @@ export const askAI = async ({
     `[${kind}-${source}] AI: ${Date.now() - t0}ms | ${mimeType} ${file.size} bytes${isAudio ? ` ${seconds.toFixed(1)}s` : ''} =>`,
     JSON.stringify(ai)
   );
+
+  ai.items = cleanMoney(ai.items);
+  ai.operations = cleanMoney(ai.operations);
+
   return { ai, billing };
 };
 

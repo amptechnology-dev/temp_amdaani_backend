@@ -268,7 +268,7 @@ const namesText = (list, max) =>
     .join('\n') || '- (none)';
 
 const ITEM_JSON =
-  '{"name":"","spokenName":"","quantity":null,"unit":null,"price":null,"lineTotal":null,"gstRate":null,"withTax":false,"taxMode":null}';
+  '{"name":"","spokenName":"","quantity":null,"unit":null,"price":null,"lineTotal":null,"priceQuantity":null,"priceUnit":null,"moneyText":"","gstRate":null,"withTax":false,"taxMode":null}';
 
 const AUDIO_INTRO = `You will hear a shopkeeper's order. The speech can be Bengali, Hindi, English or a mix of them (often a rural dialect, spoken fast). Listen to every word carefully, including Bengali and Hindi numbers and units. Understand it.`;
 
@@ -335,6 +335,16 @@ const SPOKEN_PRICE_RULES = `- Spoken price rules (these override any conflicting
 - Examples: "mobile 20 taka" -> price 20. "mobile 20 takay dao" -> price 20. "mobile er dam 20" -> price 20. "20 ta mobile" -> quantity 20, price null. "2 ta mobile 20 taka kore" -> quantity 2, price 20.
 - "price" and "lineTotal" must be plain numbers without currency words or symbols.`;
 
+const MONEY_TEXT_RULE = `- "moneyText": copy the money said or written for this item, in digits with its currency word, for example "20 taka", "Rs 20", "20/-". Use "" when no money is given. Fill it even when "price" or "lineTotal" is already filled.`;
+
+const RATE_RULES = `- Rate basis (this overrides any conflicting rule above): when the money is stated for a measure, such as "1 kg 200 taka", "200 taka kilo", "per litre 60" or "100 gram 30 taka", it is a RATE. Set "price" to that money, "priceQuantity" and "priceUnit" to the measure, and "lineTotal" null.
+- "quantity" and "unit" are what the customer buys, not the rate measure. Example: "250 gram chicken 1 kg 200 taka" -> ONE item, quantity 250, unit Gram, price 200, priceQuantity 1, priceUnit Kilogram.
+- If no rate measure is stated, "priceQuantity" and "priceUnit" are null. Example: "250 gram chicken 50 taka" -> lineTotal 50.`;
+
+const IMAGE_PRICE_RULES = `- Price rules for images (these override any conflicting rule above):
+- A price written in the image always wins over the saved price of a product.
+- A number with taka, tk, rs, ₹, /- or written in a rate or amount column is money, never "quantity".`;
+
 const jsonShape = (source, kind) => {
   const head = source === 'audio' ? '"transcript":""' : '"extractedText":""';
   const bill = kind === 'purchase' ? ',"billNumber":""' : '';
@@ -358,10 +368,12 @@ ${PARTY_RULES[kind]}
 ${QTY_UNIT_PRICE_RULES}
 ${TAX_RULES}
 ${PAYMENT_RULES}
-${source === 'audio' ? SPOKEN_PRICE_RULES : ''}`;
+${source === 'audio' ? SPOKEN_PRICE_RULES : IMAGE_PRICE_RULES}
+${MONEY_TEXT_RULE}
+${RATE_RULES}`;
 
 const EDIT_OPERATION_JSON =
-  '{"action":"add|update|remove","line":null,"name":"","spokenName":"","quantity":null,"quantityChange":null,"unit":null,"price":null,"lineTotal":null,"gstRate":null,"withTax":false,"taxMode":null}';
+  '{"action":"add|update|remove","line":null,"name":"","spokenName":"","quantity":null,"quantityChange":null,"unit":null,"price":null,"lineTotal":null,"priceQuantity":null,"priceUnit":null,"moneyText":"","gstRate":null,"withTax":false,"taxMode":null}';
 
 export const buildEditPrompt = ({ lines, pendingItems, products, parties }) => {
   const billText =
@@ -408,6 +420,8 @@ ${QTY_UNIT_PRICE_RULES}
 ${TAX_RULES}
 ${PAYMENT_RULES}
 ${SPOKEN_PRICE_RULES}
+${MONEY_TEXT_RULE}
+${RATE_RULES}
 - If an item is already on the bill and only a price is said for it, return "update" (not "add") with "price" as the price of ONE unit. Use "lineTotal" only when the speaker says total or mot.`;
 };
 
@@ -538,8 +552,55 @@ const readMoney = (value) => {
 
 const cleanMoney = (rows) =>
   Array.isArray(rows)
-    ? rows.map((row) => ({ ...row, price: readMoney(row.price), lineTotal: readMoney(row.lineTotal) }))
+    ? rows.map((row) => {
+        const price = readMoney(row.price);
+        const lineTotal = readMoney(row.lineTotal);
+        const said = readMoney(row.moneyText);
+
+        if (price || lineTotal || !said) return { ...row, price, lineTotal };
+
+        // the AI heard the money but did not put it in a price field
+        const quantity = !row.unit && Number(row.quantity) === said ? null : row.quantity;
+
+        return row.action === 'update'
+          ? { ...row, quantity, price: said, lineTotal: null }
+          : { ...row, quantity, price: null, lineTotal: said };
+      })
     : rows;
+
+// gram is billed in kilogram, millilitre in litre
+const BIG_UNIT = { Gram: 'Kilogram', Milliliter: 'Liter' };
+
+const toBillingUnit = (row) => {
+  const saidUnit = normalizeUnit(row.unit);
+  let priceUnit = normalizeUnit(row.priceUnit);
+
+  // a unit price given with gram or ml is the rate of one kg or litre
+  if (!priceUnit && BIG_UNIT[saidUnit] && row.price) priceUnit = BIG_UNIT[saidUnit];
+
+  const unit = BIG_UNIT[saidUnit] || saidUnit || BIG_UNIT[priceUnit] || priceUnit;
+  if (!unit) return row;
+
+  const next = { ...row, unit };
+
+  if (BIG_UNIT[saidUnit]) {
+    if (positive(row.quantity)) next.quantity = round3(Number(row.quantity) / 1000);
+    if (Number(row.quantityChange)) next.quantityChange = round3(Number(row.quantityChange) / 1000);
+  }
+
+  const money = row.price || row.lineTotal;
+  if (priceUnit && money) {
+    const measure = convertQty(positive(row.priceQuantity) || 1, priceUnit, unit);
+    if (measure) {
+      next.price = round4(money / measure);
+      next.lineTotal = null;
+    }
+  }
+
+  return next;
+};
+
+const applyUnits = (rows) => (Array.isArray(rows) ? rows.map(toBillingUnit) : rows);
 
 export const askAI = async ({
   source,
@@ -586,8 +647,8 @@ export const askAI = async ({
     JSON.stringify(ai)
   );
 
-  ai.items = cleanMoney(ai.items);
-  ai.operations = cleanMoney(ai.operations);
+  ai.items = applyUnits(cleanMoney(ai.items));
+  ai.operations = applyUnits(cleanMoney(ai.operations));
 
   return { ai, billing };
 };

@@ -1,17 +1,15 @@
-import { NotificationSetting } from "../models/notificationSetting.model.js";
+import { NotificationSetting } from '../models/notificationSetting.model';
 
 export const createSetting = async (payload) => {
-
   const existingSetting = await NotificationSetting.findOne({
-    type: payload.type
+    type: payload.type,
   });
 
   if (existingSetting) {
-    throw new Error("Notification setting already exists. Please update it instead.");
+    throw new Error('Notification setting already exists. Please update it instead.');
   }
 
   return NotificationSetting.create(payload);
-
 };
 
 export const getSettings = async () => {
@@ -23,11 +21,7 @@ export const getSettingById = async (id) => {
 };
 
 export const updateSetting = async (id, payload) => {
-  return NotificationSetting.findByIdAndUpdate(
-    id,
-    payload,
-    { new: true }
-  );
+  return NotificationSetting.findByIdAndUpdate(id, payload, { new: true, runValidators: true });
 };
 
 export const deleteSetting = async (id) => {

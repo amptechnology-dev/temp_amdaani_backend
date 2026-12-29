@@ -1,6 +1,6 @@
 import cron from "node-cron";
 import { Subscription } from "../models/subscription.model.js";
-import { NotificationSetting } from "../models/NotificationSetting.model.js";
+import { NotificationSetting } from "../models/notificationSetting.model.js";
 import { sendPushNotification } from "../services/notification.service.js";
 
 cron.schedule("0 9 * * *", async () => {

@@ -22,6 +22,9 @@ const purchaseItemSchema = yup.object().shape({
     .test('is-valid-product-id', 'Invalid Product ID', (v) => (v ? isValidObjectId(v) : true))
     .nullable(),
   name: yup.string().required('Item name is required'),
+  category: yup.string().nullable(),
+  itemType: yup.string().oneOf(['product', 'service']).default('product'),
+  replacedProductId: yup.string().nullable(),
   hsn: yup.string().nullable(),
   unit: yup.string().nullable(),
   batchNo: yup.string().nullable(),

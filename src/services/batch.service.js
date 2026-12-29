@@ -378,16 +378,8 @@ export const reverseBatchesForPurchase = async (purchase, session = null, { stri
       continue;
     }
 
-    if (strict && batch.quantity < qty) {
-      throw new ApiError(409, 'Batch already used', [
-        {
-          source: 'body',
-          field: 'items',
-          message: `${item.name}: batch ${batchNo} has only ${batch.quantity} left (purchased ${qty}). Part of this stock is already sold/adjusted.`,
-        },
-      ]);
-    }
-    const take = Math.min(qty, Math.max(batch.quantity, 0));
+    // strict (edit): may go negative for a moment, the final result is checked after re-apply
+    const take = strict ? qty : Math.min(qty, Math.max(batch.quantity, 0));
     if (take > 0) await ProductBatch.updateOne({ _id: batch._id }, { $inc: { quantity: -take } }, { session });
   }
 };

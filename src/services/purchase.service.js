@@ -18,6 +18,12 @@ import { adjustProductStock, forRemoveadjustProductStock } from '../services/pro
 import { StockTransactionType } from '../config/constants.js';
 import { User } from '../models/user.model.js';
 import { applyBatchesForPurchase, reverseBatchesForPurchase, renameBatchesForPurchaseEdit } from './batch.service.js';
+import {
+  resolvePurchaseProducts,
+  cleanupReplacedProducts,
+  takeStockSnapshot,
+  assertNothingOversold,
+} from './purchaseProduct.service.js';
 
 const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 
@@ -68,11 +74,16 @@ export const createPurchase = async (data) => {
         writeConcern: { w: 'majority' },
       });
 
+      const { items } = await resolvePurchaseProducts(
+        { store: data.store, userId: data.userId, items: data.items },
+        session
+      );
+
       const purchasePayload = {
         ...data,
         vendor: vendorId,
         // ✅ remap item fields to match schema exactly
-        items: data.items.map((item) => ({
+        items: items.map((item) => ({
           ...item,
           rate: Number(item.rate ?? item.costPrice ?? 0),
           costPrice: Number(item.costPrice ?? item.rate ?? 0),
@@ -200,23 +211,28 @@ export const updatePurchase = async (purchaseId, data) => {
 
       await assertPurchaseEditable(existingPurchase._id, session);
 
-      await renameBatchesForPurchaseEdit(existingPurchase, data.items, session);
-      await reverseBatchesForPurchase(existingPurchase, session);
-      const { userId, ...updates } = data;
-      const purchasePayload = {
-        ...updates,
-        vendor: vendorId,
-      };
-      console.log('=> existingPurchase:', JSON.stringify(existingPurchase));
+      const { items, replacedIds } = await resolvePurchaseProducts(
+        { store: data.store, userId: data.userId, items: data.items, purchaseId: existingPurchase._id },
+        session
+      );
+      const snapshot = await takeStockSnapshot(existingPurchase, session);
 
-      // Reverse using the saved purchase, before it is overwritten
+      await renameBatchesForPurchaseEdit(existingPurchase, items, session);
+      await reverseBatchesForPurchase(existingPurchase, session);
       await reverseStockAfterPurchase(existingPurchase, session);
 
-      Object.assign(existingPurchase, purchasePayload);
+      const { userId, ...updates } = data;
+      Object.assign(existingPurchase, { ...updates, items, vendor: vendorId });
       await existingPurchase.save({ session });
       await updateStockAfterPurchase(existingPurchase, session);
-
       await applyBatchesForPurchase(existingPurchase, session);
+
+      await assertNothingOversold(data.store, snapshot, session);
+      await cleanupReplacedProducts(
+        { store: data.store, purchaseId: existingPurchase._id, replacedIds, items: existingPurchase.items },
+        session
+      );
+      
 
       // Object.assign(existingPurchase, purchasePayload);
       // await existingPurchase.save({ session });

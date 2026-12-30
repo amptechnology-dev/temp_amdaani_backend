@@ -87,6 +87,8 @@ const purchaseSchema = new mongoose.Schema(
     paymentMethod: String,
     paymentNote: String,
     status: { type: String, enum: ['active', 'cancelled'], default: 'active' },
+    returnedAmount: { type: Number, default: 0 },
+    refundedAmount: { type: Number, default: 0 },
     edited: { type: Boolean, default: false },
   },
   { timestamps: true }

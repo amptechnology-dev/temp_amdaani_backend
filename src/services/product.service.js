@@ -22,8 +22,9 @@ import {
   assertBatchNoFormat,
   normalizeFormBatches,
   syncFormBatches,
-  reconcileProductBatch
+  reconcileProductBatch,
 } from './batch.service.js';
+import { netOfReturns } from './return.service.js';
 
 export const createProduct = async (data, session = null) => {
   try {
@@ -159,9 +160,30 @@ export const queryProduct = async (filters = {}, options = {}) => {
       },
     },
     {
+      $lookup: {
+        from: 'billreturns',
+        let: { productId: '$_id', storeId: '$store' },
+        pipeline: [
+          { $match: { type: 'sale', status: 'active', $expr: { $eq: ['$store', '$$storeId'] } } },
+          { $unwind: '$items' },
+          { $match: { $expr: { $eq: ['$items.product', '$$productId'] } } },
+          { $group: { _id: null, qty: { $sum: '$items.quantity' } } },
+        ],
+        as: 'returnStats',
+      },
+    },
+    {
       $addFields: {
         sellCount: {
-          $ifNull: [{ $arrayElemAt: ['$invoiceStats.totalQuantity', 0] }, 0],
+          $max: [
+            0,
+            {
+              $subtract: [
+                { $ifNull: [{ $arrayElemAt: ['$invoiceStats.totalQuantity', 0] }, 0] },
+                { $ifNull: [{ $arrayElemAt: ['$returnStats.qty', 0] }, 0] },
+              ],
+            },
+          ],
         },
       },
     },
@@ -170,6 +192,7 @@ export const queryProduct = async (filters = {}, options = {}) => {
     {
       $project: {
         invoiceStats: 0,
+        returnStats: 0,
       },
     },
   ]);
@@ -1089,7 +1112,7 @@ export const getProductSuggestions = async (storeId, search = '') => {
 
 const escapeRegex = (str = '') => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-export const querySalesReport = async (store, filters = {}, options = {}) => {
+const querySalesReportRaw = async (store, filters = {}, options = {}) => {
   const {
     startDate,
     endDate,
@@ -1375,6 +1398,9 @@ export const querySalesReport = async (store, filters = {}, options = {}) => {
 
   return result;
 };
+
+// Sales report: return howa maal baad diye
+export const querySalesReport = async (...args) => netOfReturns(await querySalesReportRaw(...args));
 
 /**
  * Stock management ON thakle, requested quantity gulo available stock er moddhe ache kina check kore.

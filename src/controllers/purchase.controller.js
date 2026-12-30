@@ -19,6 +19,8 @@ import { parseTimestampRange } from '../utils/dateRange.js';
 import { buildPurchaseVoiceDraft, buildPurchaseImageDraft } from '../services/voicePurchase.service.js';
 import { assertVoiceOwner } from '../services/voiceAuth.service.js';
 import { MAX_AUDIO_SECONDS } from '../services/aiCredit.service.js';
+import { assertOwn } from '../utils/assertOwn.js';
+import { VendorPayment } from '../models/vendorPayment.model.js';
 
 export const createPurchase = expressAsyncHandler(async (req, res) => {
   req.body.store = req.user.store;
@@ -51,15 +53,19 @@ export const getPurchases = expressAsyncHandler(async (req, res) => {
 });
 
 export const addPayment = expressAsyncHandler(async (req, res) => {
+  await assertOwn(Purchase, req.params.purchaseId, req.user.store);
   const { purchaseId } = req.params;
   const purchase = await purchaseService.addPaymentToPurchase(purchaseId, {
-    ...req.body,
+    amount: Number(req.body.amount),
+    paymentMethod: req.body.paymentMethod,
+    note: req.body.note,
     userId: req.user._id,
   });
   return new ApiResponse(200, purchase, 'Payment added successfully').send(res);
 });
 
 export const removePaymentFromPurchase = expressAsyncHandler(async (req, res) => {
+  await assertOwn(VendorPayment, req.params.paymentId, req.user.store);
   const { paymentId } = req.params;
   const payment = await deleteVendorPayment(paymentId);
   if (!payment) {
@@ -176,16 +182,20 @@ export const changeInvoiceStatus = expressAsyncHandler(async (req, res) => {
 
 export const changePurchaseStatus = expressAsyncHandler(async (req, res) => {
   const { id } = req.params;
-  const status = req.body.status;
-  const invoice = await purchaseService.changePurchaseInvoiceStatus(id, status);
-  if (!invoice) {
-    throw new ApiError(404, 'Invoice not found!', [{ source: 'params', field: 'id', message: 'Invoice not found' }]);
-  }
+  const { status } = req.body;
+  const current = await assertOwn(Purchase, id, req.user.store);
+  if (current.status === 'cancelled') throw new ApiError(400, 'Purchase is already cancelled');
 
+  const purchase = await purchaseService.changePurchaseInvoiceStatus(id, status);
   if (status === 'cancelled') {
-    await purchaseService.cancelAfterPurchaseStock(id);
+    try {
+      await purchaseService.cancelAfterPurchaseStock(id);
+    } catch (error) {
+      await Purchase.updateOne({ _id: id }, { status: 'active' });
+      throw error;
+    }
   }
-  return new ApiResponse(200, invoice, 'Invoice status changed successfully').send(res);
+  return new ApiResponse(200, purchase, 'Invoice status changed successfully').send(res);
 });
 
 export const getPurchasesReport = expressAsyncHandler(async (req, res) => {

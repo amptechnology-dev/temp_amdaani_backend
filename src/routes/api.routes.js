@@ -79,5 +79,7 @@ import voiceAuthRoutes from './voiceAuth.routes.js';
 router.use('/v1/voice-auth', voiceAuthRoutes);
 import proformaRoute from './proforma.route.js';
 router.use('/proforma', proformaRoute);
+import returnRoutes from './return.routes.js';
+router.use('/returns',returnRoutes)
 
 export default router;

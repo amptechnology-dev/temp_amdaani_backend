@@ -24,6 +24,7 @@ import {
   takeStockSnapshot,
   assertNothingOversold,
 } from './purchaseProduct.service.js';
+import { assertNoReturns, netOfReturns } from './return.service.js';
 
 const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 
@@ -159,7 +160,7 @@ export const updatePurchase = async (purchaseId, data) => {
     });
   }
 
-  // ✅ Resolve vendor BEFORE starting transaction (avoids write conflict)
+  // Resolve vendor BEFORE starting transaction (avoids write conflict)
   const vendorId = await findOrCreateVendor(data.store, {
     _id: data.vendor,
     name: data.vendorName,
@@ -171,11 +172,7 @@ export const updatePurchase = async (purchaseId, data) => {
     postalCode: data.vendorPostalCode,
     gstNumber: data.vendorGstNumber,
     panNumber: data.vendorPanNumber,
-  }); // no session here
-
-  console.log('=> resolved vendorId:', vendorId);
-
-  console.log('=> updatePurchase payload:', JSON.stringify(data));
+  });
 
   if (!vendorId) {
     throw new ApiError(400, 'Could not resolve vendor', {
@@ -185,7 +182,6 @@ export const updatePurchase = async (purchaseId, data) => {
     });
   }
 
-  // ✅ Retry wrapper for TransientTransactionError
   const MAX_RETRIES = 3;
   let attempt = 0;
 
@@ -197,7 +193,6 @@ export const updatePurchase = async (purchaseId, data) => {
         writeConcern: { w: 'majority' },
       });
 
-      // ✅ Fetch existing purchase inside transaction for snapshot consistency
       const existingPurchase = await Purchase.findOne({
         _id: purchaseId,
         store: data.store,
@@ -208,6 +203,9 @@ export const updatePurchase = async (purchaseId, data) => {
           { source: 'params', field: 'id', message: 'Purchase not found' },
         ]);
       }
+
+      // Return thakle edit block
+      await assertNoReturns(existingPurchase._id, session);
 
       await assertPurchaseEditable(existingPurchase._id, session);
 
@@ -232,16 +230,6 @@ export const updatePurchase = async (purchaseId, data) => {
         { store: data.store, purchaseId: existingPurchase._id, replacedIds, items: existingPurchase.items },
         session
       );
-      
-
-      // Object.assign(existingPurchase, purchasePayload);
-      // await existingPurchase.save({ session });
-      // await updateStockAfterPurchase(
-      //   existingPurchase,
-      //   session
-      // );
-
-      // ✅ Handle partial payment update
 
       await updateVendorPayment(
         {
@@ -260,26 +248,20 @@ export const updatePurchase = async (purchaseId, data) => {
     } catch (error) {
       await session.abortTransaction();
 
-      // ✅ Retry only on transient transaction errors
       const isTransient = error?.errorLabels?.includes('TransientTransactionError') || error?.code === 112;
 
       if (isTransient && attempt < MAX_RETRIES - 1) {
         attempt++;
         console.warn(`⚠️ TransientTransactionError, retrying... attempt ${attempt}`);
-        await session.endSession();
-        await new Promise((res) => setTimeout(res, 50 * attempt)); // backoff
+        await new Promise((res) => setTimeout(res, 50 * attempt));
         continue;
       }
 
-      await session.endSession();
       console.error('❌ updatePurchase error:', error.message);
       handleDuplicateKeyError(error, Purchase);
       throw error;
     } finally {
-      if (session.inTransaction()) {
-        await session.abortTransaction();
-      }
-      session.endSession().catch(() => {});
+      await session.endSession();
     }
   }
 };
@@ -374,7 +356,6 @@ export const addPaymentToPurchase = async (purchaseId, paymentData) => {
   try {
     session.startTransaction();
 
-    // Update purchase payment status
     const purchase = await Purchase.findById(purchaseId).select('-items').session(session);
     if (!purchase || purchase.paymentStatus === 'paid') {
       throw new ApiError(400, 'Invalid payment!', [
@@ -382,32 +363,22 @@ export const addPaymentToPurchase = async (purchaseId, paymentData) => {
       ]);
     }
 
-    if (paymentData.amount > purchase.amountDue) {
+    if (paymentData.amount > purchase.amountDue + 0.5) {
       throw new ApiError(400, 'Invalid payment amount!', [
-        { source: 'body', field: 'amount', message: 'Payment amount exceeds purchase grand total' },
+        { source: 'body', field: 'amount', message: 'Payment amount exceeds due amount' },
       ]);
     }
 
     const payment = await createVendorPayment(
-      {
-        store: purchase.store,
-        purchase: purchaseId,
-        ...paymentData,
-        isInitial: false, // ← due payment
-      },
+      { store: purchase.store, purchase: purchaseId, ...paymentData, isInitial: false },
       session
     );
 
-    purchase.amountPaid += paymentData.amount;
-    purchase.amountDue -= paymentData.amount;
+    purchase.amountPaid = round2(purchase.amountPaid + paymentData.amount);
+    purchase.amountDue = round2(Math.max(purchase.amountDue - paymentData.amount, 0));
+    purchase.paymentStatus = purchase.amountDue < 0.5 ? 'paid' : 'partial';
 
-    // Update payment status
-    if (purchase.amountPaid >= Math.round(purchase.grandTotal)) {
-      purchase.paymentStatus = 'paid';
-    } else {
-      purchase.paymentStatus = 'partial';
-    }
-    const updatedPurchase = await purchase.save(session ? { session } : undefined);
+    const updatedPurchase = await purchase.save({ session });
     await session.commitTransaction();
     return { updatedPurchase, payment };
   } catch (error) {
@@ -590,6 +561,7 @@ export const reversePaymentOnPurchase = async (paymentId, { store, reason, user 
 // };
 
 export const changePurchaseInvoiceStatus = async (invoiceId, status) => {
+  if (status === 'cancelled') await assertNoReturns(invoiceId);
   return Purchase.findByIdAndUpdate(invoiceId, { status }, { new: true });
 };
 
@@ -646,7 +618,7 @@ export const cancelAfterPurchaseStock = async (purchaseId) => {
 
 const escapeRegex = (str = '') => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-export const queryPurchasesReport = async (filters = {}) => {
+const queryPurchasesReportRaw = async (filters = {}) => {
   const {
     store,
     startDate,
@@ -847,6 +819,10 @@ export const queryPurchasesReport = async (filters = {}) => {
   return result;
 };
 
+// Purchase report: return howa maal baad diye
+export const queryPurchasesReport = async (...args) =>
+  netOfReturns(await queryPurchasesReportRaw(...args));
+
 export const getSearchSuggestions = async ({ store, q }) => {
   const storeId = new mongoose.Types.ObjectId(String(store));
 
@@ -905,112 +881,45 @@ export const getSearchSuggestions = async ({ store, q }) => {
   ];
 };
 
-export const getVendorWisePurchaseReport = async (filters = {}) => {
-  const { store, startDate, endDate } = filters;
+export const getVendorWisePurchaseReport = async ({ store, startDate, endDate } = {}) => {
+  const match = { status: { $ne: 'cancelled' }, paymentStatus: { $in: ['partial', 'unpaid'] } };
+  if (store) match.store = new mongoose.Types.ObjectId(String(store));
+  if (startDate && endDate) match.date = { $gte: new Date(startDate), $lte: new Date(endDate) };
 
-  const matchStage = {
-    status: {
-      $ne: 'cancelled',
-    },
-
-    paymentStatus: {
-      $in: ['partial', 'unpaid'],
-    },
-  };
-
-  if (store) {
-    matchStage.store = new mongoose.Types.ObjectId(String(store));
-  }
-
-  if (startDate && endDate) {
-    matchStage.date = {
-      $gte: new Date(startDate),
-      $lte: new Date(endDate),
-    };
-  }
+  const returned = { $ifNull: ['$returnedAmount', 0] };
+  const netTotal = { $subtract: ['$grandTotal', returned] };
+  const netPaid = { $subtract: ['$amountPaid', { $ifNull: ['$refundedAmount', 0] }] };
 
   return Purchase.aggregate([
-    {
-      $match: matchStage,
-    },
-
-    // Vendor Details
-    {
-      $lookup: {
-        from: 'vendors',
-        localField: 'vendor',
-        foreignField: '_id',
-        as: 'vendor',
-      },
-    },
-
-    {
-      $unwind: {
-        path: '$vendor',
-        preserveNullAndEmptyArrays: true,
-      },
-    },
-
-    // Vendor Wise Group
+    { $match: match },
+    { $lookup: { from: 'vendors', localField: 'vendor', foreignField: '_id', as: 'vendor' } },
+    { $unwind: { path: '$vendor', preserveNullAndEmptyArrays: true } },
     {
       $group: {
         _id: '$vendor._id',
-
-        vendorName: {
-          $first: '$vendor.name',
-        },
-
-        vendorMobile: {
-          $first: '$vendor.mobile',
-        },
-
-        vendorGstNumber: {
-          $first: '$vendor.gstNumber',
-        },
-
-        totalPurchaseAmount: {
-          $sum: '$grandTotal',
-        },
-
-        totalPaidAmount: {
-          $sum: '$amountPaid',
-        },
-
-        totalDueAmount: {
-          $sum: '$amountDue',
-        },
-
-        totalInvoices: {
-          $sum: 1,
-        },
-
+        vendorName: { $first: '$vendor.name' },
+        vendorMobile: { $first: '$vendor.mobile' },
+        vendorGstNumber: { $first: '$vendor.gstNumber' },
+        totalPurchaseAmount: { $sum: netTotal },
+        totalPaidAmount: { $sum: netPaid },
+        totalDueAmount: { $sum: '$amountDue' },
+        totalInvoices: { $sum: 1 },
         invoices: {
           $push: {
             purchaseId: '$_id',
-
             invoiceNo: '$invoiceNumber',
-
             date: '$date',
-
-            grandTotal: '$grandTotal',
-
-            amountPaid: '$amountPaid',
-
+            grandTotal: netTotal,
+            returnedAmount: returned,
+            amountPaid: netPaid,
             amountDue: '$amountDue',
-
             paymentStatus: '$paymentStatus',
-
             status: '$status',
           },
         },
       },
     },
-
-    {
-      $sort: {
-        vendorName: 1,
-      },
-    },
+    { $sort: { vendorName: 1 } },
   ]);
 };
 

@@ -139,6 +139,8 @@ const invoiceSchema = new mongoose.Schema(
     isActive: { type: Boolean, default: true },
     ewayBill: { type: ewayBillSchema, default: undefined },
     isLocked: { type: Boolean, default: false },
+    returnedAmount: { type: Number, default: 0 },
+    refundedAmount: { type: Number, default: 0 },
   },
   { timestamps: true }
 );

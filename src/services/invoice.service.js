@@ -25,6 +25,7 @@ import {
   assignFefoBatches,
 } from './batch.service.js';
 const AUTO_BILL_SOURCES = ['voice', 'image'];
+import { assertNoReturns, getReturnGstRows, deductReturnedItems } from './return.service.js';
 
 export const createInvoice = async (data) => {
   const { items = [] } = data;
@@ -186,6 +187,9 @@ export const updateInvoice = async (invoiceId, data, user = null) => {
     const invoice = await Invoice.findById(invoiceId).session(session);
     if (!invoice) throw new ApiError(404, 'Invoice not found');
 
+    // Return thakle edit block
+    await assertNoReturns(invoice._id, session);
+
     const allowNegativeStock =
       (data.allowNegativeStock === true || data.allowNegativeStock === 'true') &&
       !(await isBatchTrackingOn(invoice.store, session));
@@ -196,15 +200,11 @@ export const updateInvoice = async (invoiceId, data, user = null) => {
 
     if (invoice.ewayBill?.status === 'active') {
       throw new ApiError(400, 'This invoice has an active E-way bill and cannot be edited.', [
-        {
-          source: 'params',
-          field: 'id',
-          message: 'Cancel the E-way bill first to edit this invoice.',
-        },
+        { source: 'params', field: 'id', message: 'Cancel the E-way bill first to edit this invoice.' },
       ]);
     }
 
-    // --- Guard: due payment receive hoye gele edit kora jabe na ---
+    // Due payment receive hoye gele edit kora jabe na
     const { initials, activeInitial, activeDues, dueCollectedAmount } = await splitInvoicePayments(
       invoice._id,
       session
@@ -220,7 +220,7 @@ export const updateInvoice = async (invoiceId, data, user = null) => {
       ]);
     }
 
-    // --- Step 1: Build invoice items ---
+    // Step 1: Build invoice items
     const invoiceItems = [];
 
     for (const item of items) {
@@ -230,10 +230,7 @@ export const updateInvoice = async (invoiceId, data, user = null) => {
         console.warn(`[updateInvoice] No productId resolved for item: "${item.name}"`);
       }
 
-      invoiceItems.push({
-        ...item,
-        product: productId ?? item.product ?? null,
-      });
+      invoiceItems.push({ ...item, product: productId ?? item.product ?? null });
     }
 
     // Stock check
@@ -247,15 +244,10 @@ export const updateInvoice = async (invoiceId, data, user = null) => {
     }
 
     if (!allowNegativeStock) {
-      await assertSufficientStock({
-        storeId: invoice.store,
-        items: invoiceItems,
-        session,
-        alreadyReserved,
-      });
+      await assertSufficientStock({ storeId: invoice.store, items: invoiceItems, session, alreadyReserved });
     }
 
-    // --- Step 2: Update or re-link customer ---
+    // Step 2: Update or re-link customer
     const customerId = await findOrCreateCustomer(
       invoice.store,
       {
@@ -273,11 +265,11 @@ export const updateInvoice = async (invoiceId, data, user = null) => {
       session
     );
 
-    // --- Step 3: Reverse old stock ---
+    // Step 3: Reverse old stock
     await reverseStockAfterSale(invoice, session);
     await restoreBatchesForSale(invoice, session);
 
-    // --- Step 4: Paid / due / status ---
+    // Step 4: Paid / due / status
     const grandTotal = round2(data.grandTotal ?? invoice.grandTotal ?? 0);
     const requestedPaid =
       data.amountPaid !== undefined && data.amountPaid !== null
@@ -294,7 +286,7 @@ export const updateInvoice = async (invoiceId, data, user = null) => {
     const amountDue = round2(Math.max(grandTotal - requestedPaid, 0));
     const paymentStatus = requestedPaid <= 0 ? 'unpaid' : amountDue <= 0 ? 'paid' : 'partial';
 
-    // --- Step 5: Update invoice fields (deliveryAddress ...data theke save hobe) ---
+    // Step 5: Update invoice fields
     invoice.set({
       ...data,
       items: invoiceItems,
@@ -306,7 +298,7 @@ export const updateInvoice = async (invoiceId, data, user = null) => {
     });
     await invoice.save({ session });
 
-    // --- Step 6: Initial payment transaction update ---
+    // Step 6: Initial payment transaction update
     if (activeInitial) {
       const $set = { amount: requestedPaid, isInitial: true };
       if (data.paymentMethod) $set.paymentMethod = data.paymentMethod;
@@ -433,6 +425,8 @@ export const getInvoiceById = async (id) => {
         discountTotal: 1,
         roundOff: 1,
         grandTotal: 1,
+        returnedAmount: 1,
+        refundedAmount: 1,
         paymentStatus: 1,
         amountPaid: 1,
         amountDue: 1,
@@ -869,117 +863,45 @@ export const getLastInvoice = async (store) => {
   return result[0] || null;
 };
 
-export const getProductWiseInvoices = async (filters = {}) => {
-  const { store, startDate, endDate } = filters;
-
-  const matchStage = {
-    status: { $ne: 'cancelled' }, // exclude cancelled invoices
-  };
-
-  if (store) {
-    // Fix 1: always cast to ObjectId — safe whether store is string or ObjectId
-    matchStage.store = new mongoose.Types.ObjectId(String(store));
-  }
-
+export const getProductWiseInvoices = async ({ store, startDate, endDate } = {}) => {
+  const query = { status: { $ne: 'cancelled' } };
+  if (store) query.store = store;
   if (startDate && endDate) {
-    const start = new Date(startDate);
-    start.setHours(0, 0, 0, 0);
-    const end = new Date(endDate);
-    end.setHours(23, 59, 59, 999);
-
-    matchStage.invoiceDate = { $gte: start, $lte: end };
+    query.invoiceDate = {
+      $gte: new Date(new Date(startDate).setHours(0, 0, 0, 0)),
+      $lte: new Date(new Date(endDate).setHours(23, 59, 59, 999)),
+    };
   }
 
-  console.log('matchStage =>', JSON.stringify(matchStage));
+  const invoices = await Invoice.find(query)
+    .select('invoiceNumber invoiceDate grandTotal returnedAmount items')
+    .sort({ invoiceDate: 1, invoiceNumber: 1 })
+    .lean();
+  await deductReturnedItems(invoices);
 
-  const result = await Invoice.aggregate([
-    { $match: matchStage },
-
-    { $unwind: '$items' },
-
-    {
-      $project: {
-        // Fix 2: keep invoiceDate as-is for sort; alias to `date` AFTER sort
-        invoiceDate: 1,
-        invoiceNumber: 1,
-        grandTotal: 1,
-
-        product: '$items.name',
-        productHsn: '$items.hsn',
-        unit: '$items.unit',
-        price: '$items.sellingPrice',
-        quantity: '$items.quantity',
-        discount: '$items.discount',
-        gstRate: '$items.gstRate',
-        lineTotal: '$items.total',
-
-        // Fix 3: compute taxableValue first, then derive gstAmount from it
-        taxableValue: {
-          $cond: {
-            if: '$items.isTaxInclusive',
-            then: {
-              // inclusive: base = total / (1 + gstRate/100)
-              $cond: {
-                if: { $gt: ['$items.gstRate', 0] },
-                then: {
-                  $divide: ['$items.total', { $add: [1, { $divide: ['$items.gstRate', 100] }] }],
-                },
-                else: '$items.total',
-              },
-            },
-            // exclusive: taxable = total / (1 + gstRate/100) — same formula works
-            else: {
-              $cond: {
-                if: { $gt: ['$items.gstRate', 0] },
-                then: {
-                  $divide: ['$items.total', { $add: [1, { $divide: ['$items.gstRate', 100] }] }],
-                },
-                else: '$items.total',
-              },
-            },
-          },
-        },
-
-        gstAmount: {
-          $round: [
-            {
-              $cond: {
-                if: { $gt: ['$items.gstRate', 0] },
-                then: {
-                  // gstAmount = total - (total / (1 + rate/100))
-                  $subtract: [
-                    '$items.total',
-                    {
-                      $divide: ['$items.total', { $add: [1, { $divide: ['$items.gstRate', 100] }] }],
-                    },
-                  ],
-                },
-                else: 0,
-              },
-            },
-            2,
-          ],
-        },
-      },
-    },
-
-    // Fix 2 continued: sort on invoiceDate (still exists at this stage)
-    { $sort: { invoiceDate: 1, invoiceNumber: 1 } },
-
-    // Rename invoiceDate → date only for the final output shape
-    {
-      $addFields: {
-        date: '$invoiceDate',
-      },
-    },
-    {
-      $project: {
-        invoiceDate: 0, // remove the original field from output
-      },
-    },
-  ]);
-
-  return result;
+  return invoices.flatMap((inv) =>
+    inv.items
+      .filter((i) => i.quantity > 0)
+      .map((i) => {
+        const taxable = i.gstRate > 0 ? i.total / (1 + i.gstRate / 100) : i.total;
+        return {
+          _id: inv._id,
+          invoiceNumber: inv.invoiceNumber,
+          grandTotal: inv.grandTotal - (inv.returnedAmount || 0),
+          product: i.name,
+          productHsn: i.hsn,
+          unit: i.unit,
+          price: i.sellingPrice,
+          quantity: i.quantity,
+          discount: i.discount,
+          gstRate: i.gstRate,
+          lineTotal: i.total,
+          taxableValue: taxable,
+          gstAmount: Math.round((i.total - taxable) * 100) / 100,
+          date: inv.invoiceDate,
+        };
+      })
+  );
 };
 
 // customer-er state (naam ba code) → 2 digit GST state code
@@ -1033,12 +955,10 @@ const toStateCode = (state) => {
   return GST_STATE_CODES[key] || '';
 };
 
-export const getGstSalesReport = async (filters = {}) => {
-  const { store, startDate, endDate } = filters;
-
-  const matchStage = { status: { $ne: 'cancelled' } };
-  if (store) matchStage.store = new mongoose.Types.ObjectId(String(store));
-  if (startDate && endDate) matchStage.invoiceDate = { $gte: startDate, $lte: endDate };
+export const getGstSalesReport = async ({ store, startDate, endDate } = {}) => {
+  const match = { status: { $ne: 'cancelled' } };
+  if (store) match.store = new mongoose.Types.ObjectId(String(store));
+  if (startDate && endDate) match.invoiceDate = { $gte: startDate, $lte: endDate };
 
   const rate = { $ifNull: ['$items.gstRate', 0] };
   const igst = { $eq: ['$isIgst', true] };
@@ -1046,7 +966,7 @@ export const getGstSalesReport = async (filters = {}) => {
   const halfTax = { $round: [{ $divide: ['$lineTax', 2] }, 2] };
 
   const result = await Invoice.aggregate([
-    { $match: matchStage },
+    { $match: match },
     {
       $lookup: {
         from: 'customers',
@@ -1056,12 +976,8 @@ export const getGstSalesReport = async (filters = {}) => {
         pipeline: [{ $project: { state: 1 } }],
       },
     },
-    { $unwind: '$items' }, // 0% item-o thakbe
-    {
-      $addFields: {
-        lineBase: { $divide: ['$items.total', { $add: [1, { $divide: [rate, 100] }] }] },
-      },
-    },
+    { $unwind: '$items' },
+    { $addFields: { lineBase: { $divide: ['$items.total', { $add: [1, { $divide: [rate, 100] }] }] } } },
     { $addFields: { lineTax: { $subtract: ['$items.total', '$lineBase'] } } },
     { $sort: { invoiceDate: 1, invoiceNumber: 1 } },
     {
@@ -1089,180 +1005,132 @@ export const getGstSalesReport = async (filters = {}) => {
     },
   ]);
 
-  return result.map(({ customerState, ...row }) => ({
+  const returnRows = await getReturnGstRows({ store, type: 'sale', startDate, endDate });
+  return [...result, ...returnRows].map(({ customerState, ...row }) => ({
     ...row,
     customerStateCode: toStateCode(customerState),
   }));
 };
 
-export const getGstPurchaseReport = async (filters = {}) => {
-  const { store, startDate, endDate } = filters;
-
-  const matchStage = {
-    status: { $ne: 'cancelled' }, // cancelled purchase বাদ
-  };
-
-  if (store) {
-    matchStage.store = new mongoose.Types.ObjectId(store);
-  }
-
+export const getGstPurchaseReport = async ({ store, startDate, endDate } = {}) => {
+  const match = { status: { $ne: 'cancelled' } };
+  if (store) match.store = new mongoose.Types.ObjectId(String(store));
   if (startDate || endDate) {
-    matchStage.date = {};
-    if (startDate) matchStage.date.$gte = new Date(startDate);
-    if (endDate) {
-      const end = new Date(endDate);
-      end.setHours(23, 59, 59, 999);
-      matchStage.date.$lte = end;
-    }
+    match.date = {};
+    if (startDate) match.date.$gte = new Date(startDate);
+    if (endDate) match.date.$lte = new Date(new Date(endDate).setHours(23, 59, 59, 999));
   }
+
+  const half = { $round: [{ $divide: ['$items.gstAmount', 2] }, 2] };
+  const halfRate = { $divide: ['$items.gstRate', 2] };
 
   const result = await Purchase.aggregate([
-    { $match: matchStage },
-
+    { $match: match },
     { $unwind: '$items' },
-
     { $match: { 'items.gstRate': { $gt: 0 } } },
-
     {
       $addFields: {
         'items.taxableValue': {
-          $round: [
-            {
-              $divide: ['$items.total', { $add: [1, { $divide: ['$items.gstRate', 100] }] }],
-            },
-            2,
-          ],
+          $round: [{ $divide: ['$items.total', { $add: [1, { $divide: ['$items.gstRate', 100] }] }] }, 2],
         },
       },
     },
-
-    // Step 2: taxableValue পেলে gstAmount = total - taxableValue
-    {
-      $addFields: {
-        'items.gstAmount': {
-          $round: [{ $subtract: ['$items.total', '$items.taxableValue'] }, 2],
-        },
-      },
-    },
-
+    { $addFields: { 'items.gstAmount': { $round: [{ $subtract: ['$items.total', '$items.taxableValue'] }, 2] } } },
     {
       $project: {
         invoiceDate: '$date',
         invoiceNumber: '$invoiceNumber',
-
         supplierName: { $ifNull: ['$vendorName', 'Unknown Vendor'] },
         supplierGst: { $ifNull: ['$vendorGstNumber', '-'] },
         supplierPan: { $ifNull: ['$vendorPanNumber', '-'] },
         supplierState: { $ifNull: ['$vendorState', '-'] },
-
         item: '$items.name',
         hsn: { $ifNull: ['$items.hsn', '-'] },
         unit: { $ifNull: ['$items.unit', '-'] },
         quantity: '$items.quantity',
-
         taxableValue: '$items.taxableValue',
         gstRate: '$items.gstRate',
         isIgst: '$isIgst',
-
-        // isIgst true হলে IGST column এ বসবে, false হলে CGST+SGST split হবে
         igstPercent: { $cond: ['$isIgst', '$items.gstRate', 0] },
         igstAmount: { $cond: ['$isIgst', '$items.gstAmount', 0] },
-
-        cgstPercent: { $cond: ['$isIgst', 0, { $divide: ['$items.gstRate', 2] }] },
-        sgstPercent: { $cond: ['$isIgst', 0, { $divide: ['$items.gstRate', 2] }] },
-
-        cgstAmount: {
-          $cond: ['$isIgst', 0, { $round: [{ $divide: ['$items.gstAmount', 2] }, 2] }],
-        },
-        sgstAmount: {
-          $cond: ['$isIgst', 0, { $round: [{ $divide: ['$items.gstAmount', 2] }, 2] }],
-        },
-
+        cgstPercent: { $cond: ['$isIgst', 0, halfRate] },
+        sgstPercent: { $cond: ['$isIgst', 0, halfRate] },
+        cgstAmount: { $cond: ['$isIgst', 0, half] },
+        sgstAmount: { $cond: ['$isIgst', 0, half] },
         totalGstAmount: '$items.gstAmount',
         invoiceAmount: '$grandTotal',
       },
     },
-
     { $sort: { invoiceDate: 1, invoiceNumber: 1 } },
   ]);
 
-  return result;
+  const returnRows = await getReturnGstRows({ store, type: 'purchase', startDate, endDate });
+  return [...result, ...returnRows];
 };
 
-export const getProfitLossReport = async (filters = {}) => {
-  const { store, startDate, endDate, productId } = filters;
-
-  const t0 = Date.now();
+export const getProfitLossReport = async ({ store, startDate, endDate, productId } = {}) => {
   const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
-
   const storeId = store ? new mongoose.Types.ObjectId(String(store)) : null;
-  const filterProductId = productId ? String(productId) : null;
+  const onlyId = productId ? String(productId) : null;
+  const KEYS = [
+    'totalSales',
+    'totalPurchase',
+    'profitLoss',
+    'totalSalesWithGst',
+    'totalPurchaseWithGst',
+    'profitLossWithGst',
+  ];
+  const blank = () => Object.fromEntries(KEYS.map((k) => [k, 0]));
+  const addTo = (target, source) => KEYS.forEach((k) => (target[k] += source[k]));
+  const rounded = (source) => Object.fromEntries(KEYS.map((k) => [k, round2(source[k])]));
 
-  // ── Step 1: Invoice fetch ─────────────────────────────────────────────
-  const invoiceQuery = { status: { $ne: 'cancelled' } };
-  if (storeId) invoiceQuery.store = storeId;
-  if (startDate && endDate) {
-    invoiceQuery.invoiceDate = { $gte: new Date(startDate), $lte: new Date(endDate) };
-  }
-  if (filterProductId) {
-    invoiceQuery['items.product'] = new mongoose.Types.ObjectId(filterProductId);
-  }
+  const query = { status: { $ne: 'cancelled' } };
+  if (storeId) query.store = storeId;
+  if (startDate && endDate) query.invoiceDate = { $gte: new Date(startDate), $lte: new Date(endDate) };
+  if (onlyId) query['items.product'] = new mongoose.Types.ObjectId(onlyId);
 
-  const invoices = await Invoice.find(invoiceQuery)
+  const invoices = await Invoice.find(query)
     .select(
-      'invoiceNumber invoiceDate customerName customerMobile items.product items.name items.quantity items.sellingPrice items.gstRate items.isTaxInclusive items.total'
+      'invoiceNumber invoiceDate customerName customerMobile items._id items.product items.name items.quantity items.sellingPrice items.gstRate items.isTaxInclusive items.total'
     )
     .sort({ invoiceDate: 1 })
     .maxTimeMS(30000)
     .lean();
+  await deductReturnedItems(invoices);
 
-  console.log(`[P&L] invoices fetched: ${invoices.length} in ${Date.now() - t0}ms`);
-
-  // ── Step 2: which products need purchase cost ─────────────────────────
-  const neededProducts = new Set();
-  invoices.forEach((inv) => {
+  const needed = new Set();
+  invoices.forEach((inv) =>
     (inv.items || []).forEach((it) => {
-      if (!it.product) return;
-      if (filterProductId && String(it.product) !== filterProductId) return;
-      neededProducts.add(String(it.product));
-    });
-  });
+      if (it.product && (!onlyId || String(it.product) === onlyId)) needed.add(String(it.product));
+    })
+  );
 
-  // ── Step 3: latest purchase cost (both without GST and with GST) ──────
-  const t1 = Date.now();
-  const purchaseCostMap = new Map(); // productId -> { excl, incl }
-
-  // Returns purchase cost per unit: { excl: without GST, incl: with GST }
-  const calcPurchasePerUnit = (item) => {
+  const unitCost = (item) => {
     const gst = Number(item.gstRate || 0);
     const qty = Math.max(1, Number(item.quantity || 1));
     const total = Number(item.total || 0);
-    const rate = Number(item.rate || 0);
-    const isIncl = item.isPurchaseTaxInclusive ?? item.isTaxInclusive ?? false;
-    const discType = item.purchaseDiscountType || 'amount';
-    const discPct = Number(item.purchaseDiscountPercentage || 0);
-    const discRaw = Number(item.purchaseDiscount || 0);
     const divisor = 1 + gst / 100;
+    if (total > 0) return { excl: total / divisor / qty, incl: total / qty };
 
-    if (total > 0) {
-      return { excl: total / divisor / qty, incl: total / qty };
-    }
-
-    const discPerUnit = discType === 'percentage' ? rate * (discPct / 100) : discRaw / qty;
-    const excl = Math.max(0, isIncl && gst > 0 ? (rate - discPerUnit) / divisor : rate - discPerUnit);
+    const rate = Number(item.rate || 0);
+    const inclusive = item.isPurchaseTaxInclusive ?? item.isTaxInclusive ?? false;
+    const discount =
+      item.purchaseDiscountType === 'percentage'
+        ? rate * (Number(item.purchaseDiscountPercentage || 0) / 100)
+        : Number(item.purchaseDiscount || 0) / qty;
+    const excl = Math.max(0, inclusive && gst > 0 ? (rate - discount) / divisor : rate - discount);
     return { excl, incl: excl * divisor };
   };
 
-  if (neededProducts.size > 0) {
-    const neededObjectIds = Array.from(neededProducts).map((id) => new mongoose.Types.ObjectId(id));
-
-    const purchaseQuery = {
+  const costs = new Map();
+  if (needed.size) {
+    const q = {
       status: { $ne: 'cancelled' },
-      'items.product': { $in: neededObjectIds },
+      'items.product': { $in: [...needed].map((id) => new mongoose.Types.ObjectId(id)) },
     };
-    if (storeId) purchaseQuery.store = storeId;
+    if (storeId) q.store = storeId;
 
-    const cursor = Purchase.find(purchaseQuery)
+    const cursor = Purchase.find(q)
       .select(
         'createdAt items.product items.rate items.gstRate items.quantity items.total items.isPurchaseTaxInclusive items.isTaxInclusive items.purchaseDiscount items.purchaseDiscountType items.purchaseDiscountPercentage'
       )
@@ -1275,186 +1143,93 @@ export const getProfitLossReport = async (filters = {}) => {
     for await (const purchase of cursor) {
       for (const item of purchase.items || []) {
         const pid = item.product ? String(item.product) : null;
-        if (!pid || !neededProducts.has(pid) || purchaseCostMap.has(pid)) continue;
-        purchaseCostMap.set(pid, calcPurchasePerUnit(item));
+        if (pid && needed.has(pid) && !costs.has(pid)) costs.set(pid, unitCost(item));
       }
-      if (purchaseCostMap.size >= neededProducts.size) break;
+      if (costs.size >= needed.size) break;
     }
   }
 
-  console.log(`[P&L] purchase costs: ${purchaseCostMap.size}/${neededProducts.size} products in ${Date.now() - t1}ms`);
+  const overall = blank();
+  const productMap = new Map();
+  const rows = [];
 
-  // ── Step 4: calculation (JS) ──────────────────────────────────────────
-  const result = [];
+  for (const inv of invoices) {
+    const invTotals = blank();
+    let lines = 0;
 
-  invoices.forEach((inv) => {
-    const items = [];
-    let totalSales = 0;
-    let totalPurchase = 0;
-    let totalProfit = 0;
-    let totalSalesWithGst = 0;
-    let totalPurchaseWithGst = 0;
-    let totalProfitWithGst = 0;
-
-    (inv.items || []).forEach((it) => {
-      if (filterProductId && String(it.product) !== filterProductId) return;
+    for (const it of inv.items || []) {
+      if (onlyId && String(it.product) !== onlyId) continue;
+      lines++;
 
       const qty = Number(it.quantity || 0);
-      const gst = Number(it.gstRate || 0);
       const total = Number(it.total || 0);
       const sp = Number(it.sellingPrice || 0);
-      const isIncl = !!it.isTaxInclusive;
-      const divisor = 1 + gst / 100;
+      const divisor = 1 + Number(it.gstRate || 0) / 100;
+      const hasTotal = total > 0 && qty > 0;
+      const saleExcl = hasTotal ? total / divisor / qty : it.isTaxInclusive ? sp / divisor : sp;
+      const saleIncl = hasTotal ? total / qty : it.isTaxInclusive ? sp : sp * divisor;
+      const cost = (it.product && costs.get(String(it.product))) || { excl: 0, incl: 0 };
+      const costQty = qty + (it.damagedQty || 0); // noshto maler cost loss
 
-      // Sale per unit — without GST
-      const saleTaxablePerUnit = total > 0 && qty > 0 ? total / divisor / qty : isIncl && gst > 0 ? sp / divisor : sp;
+      const line = {
+        totalSales: round2(saleExcl * qty),
+        totalPurchase: round2(cost.excl * costQty),
+        totalSalesWithGst: round2(saleIncl * qty),
+        totalPurchaseWithGst: round2(cost.incl * costQty),
+      };
+      line.profitLoss = round2(line.totalSales - line.totalPurchase);
+      line.profitLossWithGst = round2(line.totalSalesWithGst - line.totalPurchaseWithGst);
+      addTo(invTotals, line);
 
-      // Sale per unit — with GST
-      const saleGrossPerUnit = total > 0 && qty > 0 ? total / qty : isIncl ? sp : sp * divisor;
+      const key = it.product ? String(it.product) : `name:${it.name}`;
+      if (!productMap.has(key)) {
+        productMap.set(key, {
+          productId: it.product ? String(it.product) : null,
+          productName: it.name || 'Unknown Item',
+          quantitySold: 0,
+          invoiceIds: new Set(),
+          ...blank(),
+        });
+      }
+      const p = productMap.get(key);
+      p.quantitySold += qty;
+      p.invoiceIds.add(String(inv._id));
+      addTo(p, line);
+    }
 
-      const cost = it.product ? purchaseCostMap.get(String(it.product)) : null;
-      const purchaseTaxablePerUnit = cost?.excl || 0;
-      const purchaseGrossPerUnit = cost?.incl || 0;
-
-      // Without GST
-      const invoiceAmount = round2(saleTaxablePerUnit * qty);
-      const purchaseAmount = round2(purchaseTaxablePerUnit * qty);
-      const itemProfit = round2(invoiceAmount - purchaseAmount);
-
-      // With GST
-      const invoiceAmountWithGst = round2(saleGrossPerUnit * qty);
-      const purchaseAmountWithGst = round2(purchaseGrossPerUnit * qty);
-      const itemProfitWithGst = round2(invoiceAmountWithGst - purchaseAmountWithGst);
-
-      items.push({
-        productId: it.product || null,
-        product: it.name,
-        invoiceQuantity: qty,
-        invoiceAmount,
-        purchaseAmount,
-        itemProfit,
-        invoiceAmountWithGst,
-        purchaseAmountWithGst,
-        itemProfitWithGst,
-      });
-
-      totalSales += invoiceAmount;
-      totalPurchase += purchaseAmount;
-      totalProfit += itemProfit;
-      totalSalesWithGst += invoiceAmountWithGst;
-      totalPurchaseWithGst += purchaseAmountWithGst;
-      totalProfitWithGst += itemProfitWithGst;
-    });
-
-    if (!items.length) return;
-
-    result.push({
+    if (!lines) continue;
+    const t = rounded(invTotals);
+    addTo(overall, t);
+    rows.push({
       _id: inv._id,
       invoiceDate: inv.invoiceDate,
       invoiceNumber: inv.invoiceNumber,
       customerDescription: `${inv.customerName || 'Cash Customer'} , ${inv.customerMobile || '-'}`,
-      items,
-      totalSales: round2(totalSales),
-      totalPurchase: round2(totalPurchase),
-      profitLoss: round2(totalProfit),
-      totalSalesWithGst: round2(totalSalesWithGst),
-      totalPurchaseWithGst: round2(totalPurchaseWithGst),
-      profitLossWithGst: round2(totalProfitWithGst),
+      ...t,
     });
-  });
+  }
 
-  // ── Overall summary ───────────────────────────────────────────────────
-  const overall = result.reduce(
-    (acc, curr) => {
-      acc.totalSales += curr.totalSales;
-      acc.totalPurchase += curr.totalPurchase;
-      acc.totalProfit += curr.profitLoss;
-      acc.totalSalesWithGst += curr.totalSalesWithGst;
-      acc.totalPurchaseWithGst += curr.totalPurchaseWithGst;
-      acc.totalProfitWithGst += curr.profitLossWithGst;
-      return acc;
-    },
-    {
-      totalSales: 0,
-      totalPurchase: 0,
-      totalProfit: 0,
-      totalSalesWithGst: 0,
-      totalPurchaseWithGst: 0,
-      totalProfitWithGst: 0,
-    }
-  );
-
-  // ── Product-wise summary ──────────────────────────────────────────────
-  const productMap = new Map();
-
-  result.forEach((inv) => {
-    inv.items.forEach((it) => {
-      const key = it.productId ? String(it.productId) : `name:${it.product}`;
-
-      if (!productMap.has(key)) {
-        productMap.set(key, {
-          productId: it.productId || null,
-          productName: it.product || 'Unknown Item',
-          quantitySold: 0,
-          totalSales: 0,
-          totalPurchase: 0,
-          totalProfit: 0,
-          totalSalesWithGst: 0,
-          totalPurchaseWithGst: 0,
-          totalProfitWithGst: 0,
-          invoiceIds: new Set(),
-        });
-      }
-
-      const p = productMap.get(key);
-      p.quantitySold += it.invoiceQuantity || 0;
-      p.totalSales += it.invoiceAmount || 0;
-      p.totalPurchase += it.purchaseAmount || 0;
-      p.totalProfit += it.itemProfit || 0;
-      p.totalSalesWithGst += it.invoiceAmountWithGst || 0;
-      p.totalPurchaseWithGst += it.purchaseAmountWithGst || 0;
-      p.totalProfitWithGst += it.itemProfitWithGst || 0;
-      p.invoiceIds.add(String(inv._id));
-    });
-  });
-
-  const products = Array.from(productMap.values())
-    .map((p) => {
-      const ts = round2(p.totalSales);
-      const tp = round2(p.totalProfit);
-      const tsg = round2(p.totalSalesWithGst);
-      const tpg = round2(p.totalProfitWithGst);
+  const margin = (profit, sales) => (sales > 0 ? round2((profit / sales) * 100) : 0);
+  const products = [...productMap.values()]
+    .map(({ invoiceIds, quantitySold, productId: id, productName, ...sums }) => {
+      const t = rounded(sums);
       return {
-        productId: p.productId ? String(p.productId) : null,
-        productName: p.productName,
-        quantitySold: parseFloat(p.quantitySold.toFixed(3)),
-        invoiceCount: p.invoiceIds.size,
-        totalSales: ts,
-        totalPurchase: round2(p.totalPurchase),
-        profitLoss: tp,
-        marginPercent: ts > 0 ? round2((tp / ts) * 100) : 0,
-        totalSalesWithGst: tsg,
-        totalPurchaseWithGst: round2(p.totalPurchaseWithGst),
-        profitLossWithGst: tpg,
-        marginPercentWithGst: tsg > 0 ? round2((tpg / tsg) * 100) : 0,
+        productId: id,
+        productName,
+        quantitySold: parseFloat(quantitySold.toFixed(3)),
+        invoiceCount: invoiceIds.size,
+        ...t,
+        marginPercent: margin(t.profitLoss, t.totalSales),
+        marginPercentWithGst: margin(t.profitLossWithGst, t.totalSalesWithGst),
       };
     })
     .sort((a, b) => b.profitLoss - a.profitLoss);
 
-  console.log(`[P&L] total time: ${Date.now() - t0}ms`);
-
+  const { profitLoss, profitLossWithGst, ...summary } = rounded(overall);
   return {
-    summary: {
-      totalSales: round2(overall.totalSales),
-      totalPurchase: round2(overall.totalPurchase),
-      totalProfit: round2(overall.totalProfit),
-      totalSalesWithGst: round2(overall.totalSalesWithGst),
-      totalPurchaseWithGst: round2(overall.totalPurchaseWithGst),
-      totalProfitWithGst: round2(overall.totalProfitWithGst),
-    },
+    summary: { ...summary, totalProfit: profitLoss, totalProfitWithGst: profitLossWithGst },
     products,
-    // items removed: frontend does not need them in the invoice-wise table
-    invoices: result.map(({ items, ...rest }) => rest),
+    invoices: rows,
   };
 };
 
@@ -1965,11 +1740,12 @@ export const getStockBalance = async (filters = {}) => {
 };
 
 export const addPaymentToInvoice = async (invoiceId, paymentData) => {
+  const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
   const session = await mongoose.startSession();
+
   try {
     session.startTransaction();
 
-    // Update invoice payment status
     const invoice = await Invoice.findById(invoiceId).select('-items').session(session);
     if (!invoice) {
       throw new ApiError(404, 'Invoice not found!');
@@ -1980,32 +1756,23 @@ export const addPaymentToInvoice = async (invoiceId, paymentData) => {
       ]);
     }
 
-    if (invoice.amountPaid + paymentData.amount > Math.round(invoice.grandTotal)) {
+    // Return er por due kome jay, tai grandTotal noy, amountDue dhore check
+    if (paymentData.amount > invoice.amountDue + 0.5) {
       throw new ApiError(400, 'Invalid payment amount!', [
-        { source: 'body', field: 'amount', message: 'Payment amount exceeds invoice grand total' },
+        { source: 'body', field: 'amount', message: 'Payment amount exceeds due amount' },
       ]);
     }
 
     const transaction = await createTransaction(
-      {
-        store: invoice.store,
-        invoice: invoiceId,
-        ...paymentData,
-        isInitial: false, // ← due payment
-      },
+      { store: invoice.store, invoice: invoiceId, ...paymentData, isInitial: false },
       session
     );
 
-    invoice.amountPaid += paymentData.amount;
-    invoice.amountDue -= paymentData.amount;
+    invoice.amountPaid = round2(invoice.amountPaid + paymentData.amount);
+    invoice.amountDue = round2(Math.max(invoice.amountDue - paymentData.amount, 0));
+    invoice.paymentStatus = invoice.amountDue < 0.5 ? 'paid' : 'partial';
 
-    // Update payment status
-    if (invoice.amountPaid >= Math.round(invoice.grandTotal)) {
-      invoice.paymentStatus = 'paid';
-    } else {
-      invoice.paymentStatus = 'partial';
-    }
-    const updatedInvoice = await invoice.save(session ? { session } : undefined);
+    const updatedInvoice = await invoice.save({ session });
     await session.commitTransaction();
     return { updatedInvoice, transaction };
   } catch (error) {
@@ -2020,6 +1787,7 @@ export const addPaymentToInvoice = async (invoiceId, paymentData) => {
 
 export const changeInvoiceStatus = async (invoiceId, status) => {
   if (status === 'cancelled') {
+    await assertNoReturns(invoiceId);
     const existing = await Invoice.findById(invoiceId).select('ewayBill.status').lean();
     if (existing?.ewayBill?.status === 'active') {
       throw new ApiError(400, 'Cancel the E-way bill before cancelling this invoice.', [
@@ -2088,108 +1856,45 @@ export const cancelAfterSaleStock = async (invoiceId) => {
 export const getCustomerReport = async ({ store, startDate, endDate }) => {
   const match = {
     store: new mongoose.Types.ObjectId(String(store)),
-
-    // ✅ Fully paid invoices বাদ যাবে
-    paymentStatus: {
-      $ne: 'paid',
-    },
-
-    // Optional:
-    status: {
-      $ne: 'cancelled',
-    },
+    paymentStatus: { $ne: 'paid' },
+    status: { $ne: 'cancelled' },
   };
+  if (startDate && endDate) match.createdAt = { $gte: new Date(startDate), $lte: new Date(endDate) };
 
-  if (startDate && endDate) {
-    match.createdAt = {
-      $gte: new Date(startDate),
-      $lte: new Date(endDate),
-    };
-  }
+  const returned = { $ifNull: ['$returnedAmount', 0] };
+  const netTotal = { $subtract: ['$grandTotal', returned] };
+  const netPaid = { $subtract: ['$amountPaid', { $ifNull: ['$refundedAmount', 0] }] };
 
   return Invoice.aggregate([
-    {
-      $match: match,
-    },
-
-    {
-      $lookup: {
-        from: 'customers',
-        localField: 'customer',
-        foreignField: '_id',
-        as: 'customer',
-      },
-    },
-
-    {
-      $unwind: {
-        path: '$customer',
-        preserveNullAndEmptyArrays: true,
-      },
-    },
-
-    {
-      $sort: {
-        createdAt: -1,
-      },
-    },
-
+    { $match: match },
+    { $lookup: { from: 'customers', localField: 'customer', foreignField: '_id', as: 'customer' } },
+    { $unwind: { path: '$customer', preserveNullAndEmptyArrays: true } },
+    { $sort: { createdAt: -1 } },
     {
       $group: {
         _id: '$customer._id',
-
-        customerName: {
-          $first: '$customer.name',
-        },
-
+        customerName: { $first: '$customer.name' },
         invoices: {
           $push: {
             _id: '$_id',
             invoiceNumber: '$invoiceNumber',
-            grandTotal: '$grandTotal',
-            amountPaid: '$amountPaid',
+            grandTotal: netTotal,
+            returnedAmount: returned,
+            amountPaid: netPaid,
             amountDue: '$amountDue',
             paymentStatus: '$paymentStatus',
             status: '$status',
             createdAt: '$createdAt',
           },
         },
-
-        totalInvoices: {
-          $sum: 1,
-        },
-
-        totalAmount: {
-          $sum: '$grandTotal',
-        },
-
-        totalPaid: {
-          $sum: '$amountPaid',
-        },
-
-        totalDue: {
-          $sum: '$amountDue',
-        },
+        totalInvoices: { $sum: 1 },
+        totalAmount: { $sum: netTotal },
+        totalPaid: { $sum: netPaid },
+        totalDue: { $sum: '$amountDue' },
       },
     },
-
-    {
-      $project: {
-        _id: 0,
-        customerName: 1,
-        totalInvoices: 1,
-        totalAmount: 1,
-        totalPaid: 1,
-        totalDue: 1,
-        invoices: 1,
-      },
-    },
-
-    {
-      $sort: {
-        customerName: 1,
-      },
-    },
+    { $project: { _id: 0, customerName: 1, totalInvoices: 1, totalAmount: 1, totalPaid: 1, totalDue: 1, invoices: 1 } },
+    { $sort: { customerName: 1 } },
   ]);
 };
 

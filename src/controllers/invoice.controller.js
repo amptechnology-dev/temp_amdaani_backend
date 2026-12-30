@@ -18,6 +18,8 @@ import { resolveVoiceNavigation } from '../services/voiceNavigation.service.js';
 import { getCurrentSubscription } from '../services/subscription.services.js';
 import { getAiCreditSummary, MAX_AUDIO_SECONDS } from '../services/aiCredit.service.js';
 import { assertVoiceOwner } from '../services/voiceAuth.service.js';
+import { assertOwn } from '../utils/assertOwn.js';
+import { Transaction } from '../models/transaction.model.js';
 
 export const createInvoice = expressAsyncHandler(async (req, res) => {
   req.body.store = req.user.store;
@@ -40,6 +42,8 @@ export const createInvoice = expressAsyncHandler(async (req, res) => {
 });
 
 export const updateInvoice = expressAsyncHandler(async (req, res) => {
+  await assertOwn(Invoice, req.params.id, req.user.store);
+  delete req.body.store;
   const invoice = await invoiceService.updateInvoice(req.params.id, req.body, req.user);
   if (!invoice) {
     throw new ApiError(404, 'Invoice not found!', [{ source: 'params', field: 'id', message: 'Invoice not found' }]);
@@ -47,6 +51,7 @@ export const updateInvoice = expressAsyncHandler(async (req, res) => {
   return new ApiResponse(200, invoice, 'Invoice updated successfully').send(res);
 });
 export const getInvoiceById = expressAsyncHandler(async (req, res) => {
+  await assertOwn(Invoice, req.params.id, req.user.store);
   const invoice = await invoiceService.getInvoiceById(req.params.id);
   if (!invoice) {
     throw new ApiError(404, 'Invoice not found!', [{ source: 'params', field: 'id', message: 'Invoice not found' }]);
@@ -601,9 +606,12 @@ export const getItemStockReport = expressAsyncHandler(async (req, res) => {
 });
 
 export const addPayment = expressAsyncHandler(async (req, res) => {
+  await assertOwn(Invoice, req.params.invoiceId, req.user.store);
   const { invoiceId } = req.params;
   const invoice = await invoiceService.addPaymentToInvoice(invoiceId, {
-    ...req.body,
+    amount: Number(req.body.amount),
+    paymentMethod: req.body.paymentMethod,
+    note: req.body.note,
     userId: req.user._id,
   });
   return new ApiResponse(200, invoice, 'Payment added successfully').send(res);
@@ -611,17 +619,19 @@ export const addPayment = expressAsyncHandler(async (req, res) => {
 
 export const changeInvoiceStatus = expressAsyncHandler(async (req, res) => {
   const { id } = req.params;
-  const status = req.body.status;
-  const invoice = await invoiceService.changeInvoiceStatus(id, status);
-  if (!invoice) {
-    throw new ApiError(404, 'Invoice not found!', [{ source: 'params', field: 'id', message: 'Invoice not found' }]);
-  }
-  if (status === 'cancelled') {
-    await cancelAllTransactionsForInvoice(invoice._id);
-  }
+  const { status } = req.body;
+  const current = await assertOwn(Invoice, id, req.user.store);
+  if (current.status === 'cancelled') throw new ApiError(400, 'Invoice is already cancelled');
 
+  const invoice = await invoiceService.changeInvoiceStatus(id, status);
   if (status === 'cancelled') {
-    await invoiceService.cancelAfterSaleStock(id);
+    try {
+      await invoiceService.cancelAfterSaleStock(id);
+    } catch (error) {
+      await Invoice.updateOne({ _id: id }, { status: 'active' });
+      throw error;
+    }
+    await cancelAllTransactionsForInvoice(invoice._id);
   }
   return new ApiResponse(200, invoice, 'Invoice status changed successfully').send(res);
 });
@@ -636,6 +646,7 @@ export const getTransactionsByStore = expressAsyncHandler(async (req, res) => {
   return new ApiResponse(200, transactions, 'Transactions fetched successfully').send(res);
 });
 export const removePaymentFromInvoice = expressAsyncHandler(async (req, res) => {
+  await assertOwn(Transaction, req.params.paymentId, req.user.store);
   const { paymentId } = req.params;
   const payment = await deleteTransaction(paymentId);
   if (!payment) {

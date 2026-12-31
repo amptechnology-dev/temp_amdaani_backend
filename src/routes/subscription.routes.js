@@ -29,5 +29,6 @@ router
 router
   .route('/admin/plans/:planId/apply-features')
   .patch(authorizeRoles('super-admin'), subscriptionController.applyPlanFeaturesToSubscribers);
+router.route('/admin/payment-report').get(authorizeRoles('super-admin'), subscriptionController.getAdminPaymentReport);
 
 export default router;

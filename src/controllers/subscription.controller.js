@@ -144,3 +144,12 @@ export const applyPlanFeaturesToSubscribers = expressAsyncHandler(async (req, re
   );
   return new ApiResponse(200, data, 'Plan features applied to subscribers successfully!').send(res);
 });
+
+export const getAdminPaymentReport = expressAsyncHandler(async (req, res) => {
+  const data = await subscriptionService.getAdminPaymentReport({
+    from: req.query.from,
+    to: req.query.to,
+    search: req.query.search,
+  });
+  return new ApiResponse(200, data, 'Payment report fetched successfully!').send(res);
+});

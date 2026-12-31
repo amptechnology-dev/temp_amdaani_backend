@@ -16,6 +16,7 @@ import { grantAiCredit, resolveAiAmount } from './aiCredit.service.js';
 import crypto from 'crypto';
 import logger from '../config/logger.js';
 import { bootstrapBatches } from './batch.service.js';
+import { computeGst } from '../utils/gst.js';
 
 export const syncStorePlanSettings = async (storeId) => {
   try {
@@ -929,4 +930,68 @@ export const applyPlanFeaturesToSubscribers = async (planId, features = {}) => {
   );
 
   return { matched: subs.length, updated, settingsEnabled, failed };
+};
+
+// ======================================================================
+// SUPER ADMIN: GST payment report
+// ======================================================================
+const toIstDate = (value, time) => {
+  if (!value) return null;
+  const date = new Date(`${value}T${time}+05:30`);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || Number.isNaN(date.getTime())) {
+    throw new ApiError(400, 'Invalid date. Use YYYY-MM-DD');
+  }
+  return date;
+};
+
+const KIND_LABEL = { topup: ' (Top-up)', ai: ' (AI Credit)' };
+
+export const getAdminPaymentReport = async ({ from, to, search = '' } = {}) => {
+  const filter = { status: 'success' };
+
+  const range = {};
+  const start = toIstDate(from, '00:00:00.000');
+  const end = toIstDate(to, '23:59:59.999');
+  if (start) range.$gte = start;
+  if (end) range.$lte = end;
+
+  // old payments may not have paidAt, so fall back to createdAt
+  if (start || end) filter.$or = [{ paidAt: range }, { paidAt: null, createdAt: range }];
+
+  const q = String(search || '').trim().slice(0, 50);
+  if (q) {
+    const regex = new RegExp(escapeRegexAdmin(q), 'i');
+    const stores = await Store.find({ $or: [{ name: regex }, { contactNo: regex }, { gstNumber: regex }] })
+      .select('_id')
+      .lean();
+    filter.store = { $in: stores.map((s) => s._id) };
+  }
+
+  const payments = await Payment.find(filter)
+    .populate('store', 'name contactNo gstNumber address')
+    .populate('plan', 'name')
+    .populate('subscription', 'planName')
+    .lean();
+
+  const rows = payments
+    .map((payment) => {
+      const { store } = payment;
+      const address = store?.address || {};
+      const planName = payment.plan?.name || payment.subscription?.planName || 'Unknown plan';
+
+      return {
+        _id: payment._id,
+        date: payment.paidAt || payment.createdAt,
+        transactionId: payment.transactionId,
+        storeName: store?.name || 'Deleted store',
+        address: [address.street, address.city, address.state, address.postalCode].filter(Boolean).join(', '),
+        contactNo: store?.contactNo || '',
+        gstin: store?.gstNumber || '',
+        planName: `${planName}${KIND_LABEL[payment.kind] || ''}`,
+        ...computeGst(payment.amount, store),
+      };
+    })
+    .sort((a, b) => new Date(b.date) - new Date(a.date));
+
+  return { rows };
 };

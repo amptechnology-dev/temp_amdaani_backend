@@ -44,7 +44,7 @@ const purchaseItemSchema = yup.object().shape({
   costPrice: yup.number().min(0).default(0),
   gstRate: yup.number().min(0).default(0),
   isPurchaseTaxInclusive: yup.boolean().default(false),
-  isTaxInclusive: { type: Boolean, default: false },
+  isTaxInclusive: yup.boolean().default(false),
   quantity: yup.number().required('Quantity is required').min(1),
 
   // ✅ purchase discount fields — matches schema exactly

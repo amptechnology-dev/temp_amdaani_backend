@@ -68,6 +68,13 @@ const invoiceItemSchema = new mongoose.Schema({
   batchNo: { type: String },
   mfgDate: { type: Date },
   expiryDate: { type: Date },
+  baseRate: { type: Number },
+  makingRate: { type: Number },
+  makingChargeType: { type: String },
+  wastagePercent: { type: Number },
+  makingCharge: { type: Number },
+  billShare: { type: Number, default: 0 },
+  stockQty: { type: Number },
   total: { type: Number, required: true },
 });
 
@@ -91,6 +98,7 @@ const invoiceSchema = new mongoose.Schema(
     gstTotal: { type: Number, default: 0 },
     isIgst: { type: Boolean, default: false },
     discountTotal: { type: Number, default: 0 },
+    billDiscount: { type: Number, default: 0 },
     roundOff: Number,
     grandTotal: { type: Number, required: true },
     // Metadata

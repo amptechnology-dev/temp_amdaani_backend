@@ -30,6 +30,12 @@ const invoiceItemSchema = yup.object().shape({
   isTaxInclusive: yup.boolean().default(false),
   quantity: yup.number().required('Quantity is required').moreThan(0, 'Quantity must be greater than 0'),
   discount: yup.number().min(0).default(0),
+  baseRate: yup.number().min(0),
+  makingRate: yup.number().min(0),
+  makingChargeType: yup.string().oneOf(['perUnit', 'flat', 'percentage']),
+  wastagePercent: yup.number().min(0),
+  makingCharge: yup.number().min(0),
+  billShare: yup.number().min(0).default(0),
   total: yup.number().required('Total is required').min(0),
   batch: yup
     .string()
@@ -73,6 +79,7 @@ export const createInvoice = {
     gstTotal: yup.number().min(0).default(0),
     isIgst: yup.boolean().default(false),
     discountTotal: yup.number().min(0).default(0),
+    billDiscount: yup.number().min(0).default(0),
     roundOff: yup.number().default(0),
     grandTotal: yup.number().required('Grand total is required').min(0),
     paymentStatus: yup.string().oneOf(['paid', 'unpaid', 'partial']).default('unpaid'),

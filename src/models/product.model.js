@@ -33,7 +33,7 @@ const productSchema = new mongoose.Schema(
     category: { type: mongoose.SchemaTypes.ObjectId, ref: 'Category' },
     brand: String,
     sku: String,
-    barcodes: [{ type: String, trim: true }], // barcodes[0] = primary, others = alias
+    barcodes: [{ type: String, trim: true }], 
     hsn: String,
     unit: String,
     costPrice: Number,

@@ -4,6 +4,10 @@ import { Product } from '../models/product.model.js';
 import { Purchase } from '../models/purchase.model.js';
 import { Store } from '../models/store.model.js';
 import { ApiError } from '../utils/responseHandler.js';
+import { stockQtyOf, perStockUnit } from '../utils/units.js';
+
+const round3b = (n) => Math.round((Number(n) + Number.EPSILON) * 1e6) / 1e6;
+const round6 = round3b;
 
 const DAY = 86400000;
 export const DEFAULT_BATCH_NO = 'DEFAULT';
@@ -237,10 +241,10 @@ const purchaseRates = (it) => {
   const ex = incl && g > 0 ? price / (1 + g / 100) : price;
   const withGst = incl ? price : price * (1 + g / 100);
   return {
-    purchasePrice: round2(price),
+    purchasePrice: round6(price), // FIX
     isPurchaseTaxInclusive: incl,
-    purchaseRate: round2(ex),
-    purchaseRateInclGst: round2(withGst),
+    purchaseRate: round6(ex), // FIX
+    purchaseRateInclGst: round6(withGst), // FIX
   };
 };
 
@@ -260,7 +264,7 @@ export const applyBatchesForPurchase = async (purchase, session = null) => {
   let batchNoAssigned = false;
 
   for (const item of purchase.items || []) {
-    const qty = Number(item.quantity || 0);
+    const qty = stockQtyOf(item);
     if (!item.product || qty <= 0 || serviceIds.has(String(item.product))) continue;
 
     const barcode = mode.barcode ? clean(item.barcode) : '';
@@ -286,11 +290,17 @@ export const applyBatchesForPurchase = async (purchase, session = null) => {
       );
     }
 
-    const rates = { ...purchaseRates(item), purchaseGstRate: Number(item.gstRate || 0) };
+    const rates = {
+      ...purchaseRates({
+        rate: perStockUnit(item, item.rate),
+        gstRate: item.gstRate,
+        isPurchaseTaxInclusive: item.isPurchaseTaxInclusive,
+      }),
+      purchaseGstRate: Number(item.gstRate || 0),
+    };
 
-    // purchase screen theke deoa sale details (blank = product-er value)
     const sale = {};
-    if (item.saleSellingPrice != null) sale.sellingPrice = Number(item.saleSellingPrice);
+    if (item.saleSellingPrice != null) sale.sellingPrice = round2(perStockUnit(item, item.saleSellingPrice));
     if (item.saleGstRate != null) sale.gstRate = Number(item.saleGstRate);
     if (item.saleIsTaxInclusive != null) sale.isTaxInclusive = Boolean(item.saleIsTaxInclusive);
     if (item.saleDiscountValue != null) {
@@ -298,8 +308,10 @@ export const applyBatchesForPurchase = async (purchase, session = null) => {
       const isPct = item.saleDiscountType === 'percentage';
       sale.discountType = isPct ? 'percentage' : 'amount';
       sale.discountPercentage = isPct ? v : 0;
-      sale.discountPrice = isPct ? round2((Number(item.saleSellingPrice || 0) * v) / 100) : v;
+      sale.discountPrice = isPct ? round2((Number(sale.sellingPrice || 0) * v) / 100) : round2(perStockUnit(item, v));
     }
+
+    const mrp = item.mrp ? round2(perStockUnit(item, item.mrp)) : 0;
 
     const existing = await ProductBatch.findOne({ store: purchase.store, product: item.product, batchNo }).session(
       session
@@ -317,7 +329,7 @@ export const applyBatchesForPurchase = async (purchase, session = null) => {
             quantity: qty,
             ...rates,
             ...sale,
-            mrp: Number(item.mrp || 0),
+            mrp,
           },
         ],
         { session }
@@ -336,7 +348,7 @@ export const applyBatchesForPurchase = async (purchase, session = null) => {
     }
 
     const $set = { ...rates, ...sale };
-    if (item.mrp) $set.mrp = Number(item.mrp);
+    if (mrp) $set.mrp = mrp;
     if (existing.quantity <= 0) {
       $set.expiryDate = expiryDate;
       $set.mfgDate = mfgDate;
@@ -353,12 +365,11 @@ export const applyBatchesForPurchase = async (purchase, session = null) => {
   }
 };
 
-// strict=true (edit): stop if part of the batch is already sold.  strict=false (cancel): clamp.
 export const reverseBatchesForPurchase = async (purchase, session = null, { strict = true } = {}) => {
   if (!(await isBatchTrackingOn(purchase.store, session))) return;
 
   for (const item of purchase.items || []) {
-    const qty = Number(item.quantity || 0);
+    const qty = stockQtyOf(item);
     if (!item.product || qty <= 0) continue;
     const batchNo = clean(item.batchNo) || DEFAULT_BATCH_NO;
 
@@ -369,7 +380,6 @@ export const reverseBatchesForPurchase = async (purchase, session = null, { stri
     }).session(session);
 
     if (!batch) {
-      // purchase predates batch tracking → its stock sits in the OPENING batch
       await ProductBatch.updateOne(
         { store: purchase.store, product: item.product, isOpening: true, quantity: { $gte: qty } },
         { $inc: { quantity: -qty } },
@@ -378,13 +388,10 @@ export const reverseBatchesForPurchase = async (purchase, session = null, { stri
       continue;
     }
 
-    // strict (edit): may go negative for a moment, the final result is checked after re-apply
     const take = strict ? qty : Math.min(qty, Math.max(batch.quantity, 0));
     if (take > 0) await ProductBatch.updateOne({ _id: batch._id }, { $inc: { quantity: -take } }, { session });
   }
 };
-
-/* ───────────────────────── SALE ───────────────────────── */
 
 export const allocateBatchesForSale = async (invoice, session = null) => {
   if (!(await isBatchTrackingOn(invoice.store, session))) return;
@@ -393,7 +400,7 @@ export const allocateBatchesForSale = async (invoice, session = null) => {
   const stockOn = !!store?.settings?.stockManagement;
 
   for (const item of invoice.items || []) {
-    const qty = Number(item.quantity || 0);
+    const qty = stockQtyOf(item);
     if (!item.batch || qty <= 0) continue;
 
     const batch = await ProductBatch.findOne({ _id: item.batch, store: invoice.store }).session(session);
@@ -412,7 +419,7 @@ export const allocateBatchesForSale = async (invoice, session = null) => {
     }
 
     const filter = { _id: batch._id };
-    if (stockOn) filter.quantity = { $gte: qty }; // stock off hole aatkabe na
+    if (stockOn) filter.quantity = { $gte: qty };
 
     const updated = await ProductBatch.findOneAndUpdate(filter, { $inc: { quantity: -qty } }, { new: true, session });
     if (!updated) {
@@ -430,7 +437,7 @@ export const allocateBatchesForSale = async (invoice, session = null) => {
 export const restoreBatchesForSale = async (invoice, session = null) => {
   if (!(await isBatchTrackingOn(invoice.store, session))) return;
   for (const item of invoice.items || []) {
-    const qty = Number(item.quantity || 0);
+    const qty = stockQtyOf(item);
     if (!item.batch || qty <= 0) continue;
     await ProductBatch.updateOne({ _id: item.batch, store: invoice.store }, { $inc: { quantity: qty } }, { session });
   }
@@ -616,7 +623,6 @@ export const bootstrapBatches = async (storeId) => {
   return { synced: products.length };
 };
 
-// Voice/image bill: batch select kora thake na, tai FEFO te auto assign. Stock na thakle block.
 export const assignFefoBatches = async ({ storeId, items }, session = null) => {
   const used = new Map();
   const result = [];
@@ -632,14 +638,15 @@ export const assignFefoBatches = async ({ storeId, items }, session = null) => {
 
   for (const item of items) {
     const qty = Number(item.quantity || 0);
+    const need = stockQtyOf(item);
 
     if (item.batch) {
-      used.set(String(item.batch), (used.get(String(item.batch)) || 0) + qty);
+      used.set(String(item.batch), (used.get(String(item.batch)) || 0) + need);
       result.push(item);
       continue;
     }
 
-    if (!item.product) throw shortage(item.name, 0, qty);
+    if (!item.product) throw shortage(item.name, 0, need);
 
     const product = await Product.findOne({ _id: item.product, store: storeId }).session(session);
     if (!product) throw new ApiError(404, `Product not found: ${item.name}`);
@@ -658,7 +665,7 @@ export const assignFefoBatches = async ({ storeId, items }, session = null) => {
       .filter((b) => !isExpired(b.expiryDate))
       .sort(fefoSort);
 
-    let left = qty;
+    let left = need;
     const parts = [];
     for (const b of batches) {
       const id = String(b._id);
@@ -672,20 +679,24 @@ export const assignFefoBatches = async ({ storeId, items }, session = null) => {
       if (left <= 0) break;
     }
 
-    if (left > 0) throw shortage(item.name, round3b(qty - left), qty);
+    if (left > 0) throw shortage(item.name, round3b(need - left), need);
 
+    const ratio = qty > 0 ? need / qty : 1;
     let allotted = 0;
+
     parts.forEach(({ batch, take }, i) => {
       const total =
         i === parts.length - 1
           ? round2(Number(item.total || 0) - allotted)
-          : round2((Number(item.total || 0) * take) / qty);
+          : round2((Number(item.total || 0) * take) / need);
       allotted += total;
 
       result.push({
         ...item,
-        quantity: take,
+        quantity: round3b(take / ratio),
+        stockQty: take,
         total,
+        ...(item.makingCharge ? { makingCharge: round2((item.makingCharge * take) / need) } : {}),
         batch: batch._id,
         batchNo: batch.batchNo,
         mfgDate: batch.mfgDate,
@@ -905,8 +916,6 @@ export const getBatchStockReport = async ({ store, search = '', stock = 'instock
     products,
   };
 };
-
-const round3b = (n) => Math.round((Number(n) + Number.EPSILON) * 1000) / 1000;
 
 // Product form theke asha batch row gulo validate + rate hishab
 export const normalizeFormBatches = (rows = [], { gstRate = 0, purchaseGstRate, label = 'Item' } = {}) => {

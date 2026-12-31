@@ -2,7 +2,6 @@ import mongoose from 'mongoose';
 import { Purchase } from '../models/purchase.model.js';
 import { findOrCreateVendor } from '../services/vendor.service.js';
 import { handleDuplicateKeyError } from '../utils/dbErrorHandler.js';
-import { updateStockAfterPurchase } from '../services/product.service.js';
 import {
   createVendorPayment,
   getVendorPaymentsByPurchase,
@@ -14,17 +13,25 @@ import {
 import { VendorPayment } from '../models/vendorPayment.model.js';
 import { ApiError } from '../utils/responseHandler.js';
 import { StockTransaction } from '../models/stockTransaction.model.js';
-import { adjustProductStock, forRemoveadjustProductStock } from '../services/product.service.js';
 import { StockTransactionType } from '../config/constants.js';
 import { User } from '../models/user.model.js';
 import { applyBatchesForPurchase, reverseBatchesForPurchase, renameBatchesForPurchaseEdit } from './batch.service.js';
+import {
+  updateStockAfterPurchase,
+  adjustProductStock,
+  forRemoveadjustProductStock,
+  withStockQty,
+} from '../services/product.service.js';
+import { stockQtyOf, perStockUnit } from '../utils/units.js';
+import { assertNoReturns, netOfReturns } from './return.service.js';
 import {
   resolvePurchaseProducts,
   cleanupReplacedProducts,
   takeStockSnapshot,
   assertNothingOversold,
 } from './purchaseProduct.service.js';
-import { assertNoReturns, netOfReturns } from './return.service.js';
+
+
 
 const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 
@@ -37,130 +44,6 @@ export const createPurchase = async (data) => {
     });
   }
 
-  console.log('data--> form frontend', JSON.stringify(data));
-
-  // ✅ Resolve vendor BEFORE starting transaction (avoids write conflict)
-  const vendorId = await findOrCreateVendor(data.store, {
-    _id: data.vendor,
-    name: data.vendorName,
-    mobile: data.vendorMobile,
-    address: data.vendorAddress,
-    city: data.vendorCity,
-    state: data.vendorState,
-    country: data.vendorCountry,
-    postalCode: data.vendorPostalCode,
-    gstNumber: data.vendorGstNumber,
-    panNumber: data.vendorPanNumber,
-  }); // no session here
-
-  console.log('=> resolved vendorId:', vendorId);
-
-  if (!vendorId) {
-    throw new ApiError(400, 'Could not resolve vendor', {
-      source: 'body',
-      field: 'vendor',
-      message: 'Vendor could not be found or created',
-    });
-  }
-
-  // ✅ Retry wrapper for TransientTransactionError
-  const MAX_RETRIES = 3;
-  let attempt = 0;
-
-  while (attempt < MAX_RETRIES) {
-    const session = await mongoose.startSession();
-    try {
-      session.startTransaction({
-        readConcern: { level: 'snapshot' },
-        writeConcern: { w: 'majority' },
-      });
-
-      const { items } = await resolvePurchaseProducts(
-        { store: data.store, userId: data.userId, items: data.items },
-        session
-      );
-
-      const purchasePayload = {
-        ...data,
-        vendor: vendorId,
-        // ✅ remap item fields to match schema exactly
-        items: items.map((item) => ({
-          ...item,
-          rate: Number(item.rate ?? item.costPrice ?? 0),
-          costPrice: Number(item.costPrice ?? item.rate ?? 0),
-          isPurchaseTaxInclusive: Boolean(item.isPurchaseTaxInclusive ?? false),
-          isTaxInclusive: Boolean(item.isTaxInclusive ?? false),
-          purchaseDiscount: Number(item.purchaseDiscount ?? 0),
-          baseRate: Number(item.baseRate ?? 0),
-          taxableValue: Number(item.taxableValue ?? 0),
-          gstAmount: Number(item.gstAmount ?? 0),
-        })),
-      };
-
-      const purchase = new Purchase(purchasePayload);
-      await purchase.save({ session });
-
-      await updateStockAfterPurchase(purchase, session);
-      await applyBatchesForPurchase(purchase, session);
-      console.log('parches--->', JSON.stringify(purchase));
-      await createVendorPayment(
-        {
-          store: purchase.store,
-          userId: purchase.userId,
-          purchase: purchase._id,
-          amount: purchase.amountPaid,
-          paymentMethod: purchase.paymentMethod,
-          note: purchase.paymentNote,
-          isInitial: true,
-        },
-        session
-      );
-
-      await session.commitTransaction();
-      return purchase;
-    } catch (error) {
-      await session.abortTransaction();
-
-      // ✅ Retry only on transient transaction errors
-      const isTransient = error?.errorLabels?.includes('TransientTransactionError') || error?.code === 112;
-
-      if (isTransient && attempt < MAX_RETRIES - 1) {
-        attempt++;
-        console.warn(`⚠️ TransientTransactionError, retrying... attempt ${attempt}`);
-        await session.endSession();
-        await new Promise((res) => setTimeout(res, 50 * attempt)); // backoff
-        continue;
-      }
-
-      await session.endSession();
-      console.error('❌ createPurchase error:', error.message);
-      handleDuplicateKeyError(error, Purchase);
-      throw error;
-    } finally {
-      if (session.inTransaction()) {
-        await session.abortTransaction();
-      }
-      session.endSession().catch(() => {});
-    }
-  }
-};
-
-const getItemStockReport = async () => {
-  try {
-  } catch (error) {}
-};
-
-export const updatePurchase = async (purchaseId, data) => {
-  console.log('data-->', JSON.stringify(data));
-  if (data.items && !data.items.length) {
-    throw new ApiError(400, 'Invalid purchase items!', {
-      source: 'body',
-      field: 'items',
-      message: 'Purchase must have at least one item',
-    });
-  }
-
-  // Resolve vendor BEFORE starting transaction (avoids write conflict)
   const vendorId = await findOrCreateVendor(data.store, {
     _id: data.vendor,
     name: data.vendorName,
@@ -183,30 +66,114 @@ export const updatePurchase = async (purchaseId, data) => {
   }
 
   const MAX_RETRIES = 3;
-  let attempt = 0;
 
-  while (attempt < MAX_RETRIES) {
+  for (let attempt = 1; ; attempt++) {
     const session = await mongoose.startSession();
     try {
-      session.startTransaction({
-        readConcern: { level: 'snapshot' },
-        writeConcern: { w: 'majority' },
+      session.startTransaction({ readConcern: { level: 'snapshot' }, writeConcern: { w: 'majority' } });
+
+      const { items } = await resolvePurchaseProducts(
+        { store: data.store, userId: data.userId, items: data.items },
+        session
+      );
+
+      const purchase = new Purchase({
+        ...data,
+        vendor: vendorId,
+        items: (await withStockQty(items, session)).map((item) => ({
+          ...item,
+          rate: Number(item.rate ?? item.costPrice ?? 0),
+          costPrice: Number(item.costPrice ?? item.rate ?? 0),
+          isPurchaseTaxInclusive: Boolean(item.isPurchaseTaxInclusive ?? false),
+          isTaxInclusive: Boolean(item.isTaxInclusive ?? false),
+          purchaseDiscount: Number(item.purchaseDiscount ?? 0),
+          baseRate: Number(item.baseRate ?? 0),
+          taxableValue: Number(item.taxableValue ?? 0),
+          gstAmount: Number(item.gstAmount ?? 0),
+        })),
       });
+      await purchase.save({ session });
 
-      const existingPurchase = await Purchase.findOne({
-        _id: purchaseId,
-        store: data.store,
-      }).session(session);
+      await updateStockAfterPurchase(purchase, session);
+      await applyBatchesForPurchase(purchase, session);
+      await createVendorPayment(
+        {
+          store: purchase.store,
+          userId: purchase.userId,
+          purchase: purchase._id,
+          amount: purchase.amountPaid,
+          paymentMethod: purchase.paymentMethod,
+          note: purchase.paymentNote,
+          isInitial: true,
+        },
+        session
+      );
 
+      await session.commitTransaction();
+      return purchase;
+    } catch (error) {
+      if (session.inTransaction()) await session.abortTransaction();
+
+      const isTransient = error?.errorLabels?.includes('TransientTransactionError') || error?.code === 112;
+      if (isTransient && attempt < MAX_RETRIES) {
+        await new Promise((res) => setTimeout(res, 50 * attempt));
+        continue;
+      }
+
+      console.error('createPurchase error:', error.message);
+      handleDuplicateKeyError(error, Purchase);
+      throw error;
+    } finally {
+      await session.endSession();
+    }
+  }
+};
+
+export const updatePurchase = async (purchaseId, data) => {
+  if (data.items && !data.items.length) {
+    throw new ApiError(400, 'Invalid purchase items!', {
+      source: 'body',
+      field: 'items',
+      message: 'Purchase must have at least one item',
+    });
+  }
+
+  const vendorId = await findOrCreateVendor(data.store, {
+    _id: data.vendor,
+    name: data.vendorName,
+    mobile: data.vendorMobile,
+    address: data.vendorAddress,
+    city: data.vendorCity,
+    state: data.vendorState,
+    country: data.vendorCountry,
+    postalCode: data.vendorPostalCode,
+    gstNumber: data.vendorGstNumber,
+    panNumber: data.vendorPanNumber,
+  });
+
+  if (!vendorId) {
+    throw new ApiError(400, 'Could not resolve vendor', {
+      source: 'body',
+      field: 'vendor',
+      message: 'Vendor could not be found or created',
+    });
+  }
+
+  const MAX_RETRIES = 3;
+
+  for (let attempt = 1; ; attempt++) {
+    const session = await mongoose.startSession();
+    try {
+      session.startTransaction({ readConcern: { level: 'snapshot' }, writeConcern: { w: 'majority' } });
+
+      const existingPurchase = await Purchase.findOne({ _id: purchaseId, store: data.store }).session(session);
       if (!existingPurchase) {
         throw new ApiError(404, 'Purchase not found!', [
           { source: 'params', field: 'id', message: 'Purchase not found' },
         ]);
       }
 
-      // Return thakle edit block
       await assertNoReturns(existingPurchase._id, session);
-
       await assertPurchaseEditable(existingPurchase._id, session);
 
       const { items, replacedIds } = await resolvePurchaseProducts(
@@ -220,7 +187,11 @@ export const updatePurchase = async (purchaseId, data) => {
       await reverseStockAfterPurchase(existingPurchase, session);
 
       const { userId, ...updates } = data;
-      Object.assign(existingPurchase, { ...updates, items, vendor: vendorId });
+      Object.assign(existingPurchase, {
+        ...updates,
+        items: await withStockQty(items, session),
+        vendor: vendorId,
+      });
       await existingPurchase.save({ session });
       await updateStockAfterPurchase(existingPurchase, session);
       await applyBatchesForPurchase(existingPurchase, session);
@@ -246,18 +217,15 @@ export const updatePurchase = async (purchaseId, data) => {
       await session.commitTransaction();
       return existingPurchase;
     } catch (error) {
-      await session.abortTransaction();
+      if (session.inTransaction()) await session.abortTransaction();
 
       const isTransient = error?.errorLabels?.includes('TransientTransactionError') || error?.code === 112;
-
-      if (isTransient && attempt < MAX_RETRIES - 1) {
-        attempt++;
-        console.warn(`⚠️ TransientTransactionError, retrying... attempt ${attempt}`);
+      if (isTransient && attempt < MAX_RETRIES) {
         await new Promise((res) => setTimeout(res, 50 * attempt));
         continue;
       }
 
-      console.error('❌ updatePurchase error:', error.message);
+      console.error('updatePurchase error:', error.message);
       handleDuplicateKeyError(error, Purchase);
       throw error;
     } finally {
@@ -278,11 +246,11 @@ export const reverseStockAfterPurchase = async (purchase, session = null) => {
         productId: item.product,
         date: date || new Date(),
         transactionType: StockTransactionType.PURCHASE_REVERSE,
-        quantity: -Number(item.quantity || 0),
-        rate: item.rate,
+        quantity: -stockQtyOf(item),
+        rate: perStockUnit(item, item.rate),
         batchId: item.batch,
         purchaseId,
-        remarks: `Purchase reversed for ${item.quantity} units`,
+        remarks: `Purchase reversed for ${stockQtyOf(item)} units`,
       },
       session
     );
@@ -293,28 +261,23 @@ export const reverseStockAfterPurchaseDelete = async (purchase, session = null) 
   const { items = [], date, _id: purchaseId } = purchase;
   if (!items.length) return;
 
-  console.log('reves => ', items);
-
-  // ✅ Delete old stock transactions tied to this purchase
   await StockTransaction.deleteMany({ purchaseId }, { session });
 
-  // ✅ Reverse each item by applying negative quantity
   for (const item of items) {
+    const rate = perStockUnit(item, item.rate);
+
     await adjustProductStock(
       {
         productId: item.product,
         date: date || new Date(),
         transactionType: StockTransactionType.PURCHASE_REVERSE,
-        quantity: -item.quantity, // 👈 negative to subtract stock
-        rate: item.rate,
-        mrp: item.mrp,
-        rate: item.rate,
+        quantity: -stockQtyOf(item),
+        rate,
+        mrp: item.mrp ? perStockUnit(item, item.mrp) : item.mrp,
         batchId: item.batch,
         purchaseId,
-        purchasePrice: item.rate,
-        remarks: `Purchase reversed for ${item.quantity} units`,
-        salePrice: item.sellingPrice,
-        sellingDiscount: item.sellingDiscount,
+        purchasePrice: rate,
+        remarks: `Purchase reversed for ${stockQtyOf(item)} units`,
       },
       session
     );

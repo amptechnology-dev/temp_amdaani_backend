@@ -5,12 +5,17 @@ import { Store } from '../models/store.model.js';
 import { ApiError } from '../utils/responseHandler.js';
 import { runWithAiCredit, MAX_AUDIO_SECONDS } from './aiCredit.service.js';
 import { reconcileProductBatch } from './batch.service.js';
+import { UNIT_NAMES, findUnit, convertQty } from '../utils/units.js';
+
+export { convertQty };
+
 // ======================================================================
 // Numbers
 // ======================================================================
 export const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 export const round3 = (n) => Math.round(n * 1000) / 1000;
 export const round4 = (n) => Math.round(n * 10000) / 10000;
+export const round6 = (n) => Math.round(n * 1e6) / 1e6;
 export const positive = (v) => (Number(v) > 0 ? Number(v) : null);
 
 export const readQty = (raw) => {
@@ -25,7 +30,7 @@ const MAX_CATALOG = 500; // product names sent to the AI as a hint
 const MAX_PARTIES = 2000; // customers / vendors loaded for name matching
 const MAX_PARTY_HINT = 300; // party names sent to the AI as a hint
 export const DEFAULT_GST = 18; // used when tax is mentioned but no rate
-export const MAX_GST = 28;
+export const MAX_GST = 40;
 const GST_RE = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
 const PARTY_FIELDS = 'name mobile address city state postalCode gstNumber';
 
@@ -40,55 +45,10 @@ export const fyCode = () => {
 };
 
 // ======================================================================
-// Units (same values as the database)
+// Units (from utils/units.js)
 // ======================================================================
 export const DEFAULT_UNIT = 'Piece';
-const UNITS = ['Piece', 'Box', 'Kilogram', 'Gram', 'Liter', 'Milliliter', 'Dozen'];
-
-const UNIT_WORDS = {
-  Piece: ['piece', 'pieces', 'pcs', 'pc', 'pic', 'nos', 'unit', 'units', 'পিস', 'পিছ', 'पीस', 'नग'],
-  Box: ['box', 'boxes', 'বক্স', 'বাক্স', 'बॉक्स', 'बक्सा', 'डिब्बा'],
-  Kilogram: [
-    'kilogram',
-    'kilograms',
-    'kg',
-    'kgs',
-    'kilo',
-    'kilos',
-    'কেজি',
-    'কিলো',
-    'কিলোগ্রাম',
-    'किलो',
-    'किलोग्राम',
-    'केजी',
-    'किग्रा',
-  ],
-  Gram: ['gram', 'grams', 'gm', 'gms', 'g', 'গ্রাম', 'ग्राम'],
-  Liter: ['liter', 'liters', 'litre', 'litres', 'ltr', 'ltrs', 'lt', 'l', 'লিটার', 'लीटर'],
-  Milliliter: [
-    'milliliter',
-    'milliliters',
-    'millilitre',
-    'millilitres',
-    'ml',
-    'mls',
-    'মিলি',
-    'মিলিলিটার',
-    'मिली',
-    'मिलीलीटर',
-  ],
-  Dozen: ['dozen', 'dozens', 'doz', 'dzn', 'dz', 'ডজন', 'दर्जन'],
-};
-
-// quantity conversion inside the same family: w = weight, v = volume, c = count
-const FACTORS = {
-  Kilogram: ['w', 1000],
-  Gram: ['w', 1],
-  Liter: ['v', 1000],
-  Milliliter: ['v', 1],
-  Dozen: ['c', 12],
-  Piece: ['c', 1],
-};
+const UNITS = UNIT_NAMES;
 
 // ======================================================================
 // Text helpers
@@ -132,24 +92,10 @@ export const normalizeMobile = (raw) => {
   return d.length === 10 ? d : '';
 };
 
-const UNIT_ALIAS = new Map();
-for (const [label, list] of Object.entries(UNIT_WORDS)) {
-  UNIT_ALIAS.set(clean(label), label);
-  list.forEach((w) => UNIT_ALIAS.set(clean(w), label));
-}
-
-// "kg" / "কেজি" / "Kilogram" -> "Kilogram"; unknown or empty -> null
-const normalizeUnit = (raw) => UNIT_ALIAS.get(clean(raw)) || null;
+// "kg" / "kilo" / "Kilogram" -> "Kilogram"; unknown or empty -> null
+const normalizeUnit = (raw) => findUnit(raw)?.name || null;
 // the unit a product is stocked in
 export const productUnit = (p) => normalizeUnit(p.unit) || String(p.unit || '').trim() || DEFAULT_UNIT;
-
-// null when the two units cannot be converted into each other
-export const convertQty = (qty, from, to) => {
-  const a = FACTORS[from];
-  const b = FACTORS[to];
-  if (!a || !b || a[0] !== b[0]) return null;
-  return round3((qty * a[1]) / b[1]);
-};
 
 // ======================================================================
 // AI (Google Gemini API)
@@ -267,8 +213,15 @@ const namesText = (list, max) =>
     .map((x) => `- ${String(x.name).replace(/\s+/g, ' ').trim().slice(0, 60)}`)
     .join('\n') || '- (none)';
 
+const EXTRA_ITEM_FIELDS =
+  '"discount":null,"discountType":null,"discountScope":null,"makingCharge":null,"makingChargeType":null,"wastagePercent":null,"mrp":null,"hsn":"","brand":"","batchNo":"","mfgDate":"","expiryDate":""';
+const EXTRA_ORDER_FIELDS =
+  '"billDiscount":null,"billDiscountType":null,"finalAmount":null,"deliveryAddress":"","invoiceDate":"","billType":null,"isIgst":null,"paymentNote":"","remarks":""';
+
 const ITEM_JSON =
-  '{"name":"","spokenName":"","quantity":null,"unit":null,"price":null,"lineTotal":null,"priceQuantity":null,"priceUnit":null,"moneyText":"","gstRate":null,"withTax":false,"taxMode":null}';
+  '{"name":"","spokenName":"","quantity":null,"unit":null,"price":null,"lineTotal":null,"priceQuantity":null,"priceUnit":null,"moneyText":"","gstRate":null,"withTax":false,"taxMode":null,' +
+  EXTRA_ITEM_FIELDS +
+  '}';
 
 const AUDIO_INTRO = `You will hear a shopkeeper's order. The speech can be Bengali, Hindi, English or a mix of them (often a rural dialect, spoken fast). Listen to every word carefully, including Bengali and Hindi numbers and units. Understand it.`;
 
@@ -307,7 +260,7 @@ const PARTY_RULES = {
 
 const QTY_UNIT_PRICE_RULES = `- "quantity": the amount to buy, as a number. If no quantity is said or written, use null.
 - "unit": exactly one of: ${UNITS.join(', ')}. Map: kg/kilo/কেজি/কিলো/किलो = Kilogram; gram/gm/গ্রাম/ग्राम = Gram; litre/ltr/লিটার/लीटर = Liter; ml/মিলি/मिली = Milliliter; dozen/ডজন/दर्जन = Dozen; box/বক্স/बॉक्स = Box; pcs/piece/পিস/पीस = Piece.
-- If NO unit is said or written for an item, "unit" MUST be null. NEVER assume a unit. Counting words ta, ti, টা, টি are NOT units. If the unit is not in the list above (packet, bag, bottle, carton, meter...), return it as said, in English letters.
+- If NO unit is said or written for an item, "unit" MUST be null. NEVER assume a unit. Counting words ta, ti, টা, টি are NOT units. If the unit is not in the list above, return it as said, in English letters.
 - Fractions: dhai/ঢাই/ढाई = 2.5, der/দেড়/डेढ़ = 1.5, aadha/আধা/आधा = 0.5, pao/পাও/पाव = 0.25, sawa/সোয়া/सवा = +0.25 (sawa kilo = 1.25), sharey/সাড়ে/साढ़े = +0.5 (sharey tin kilo = 3.5), poune/পৌনে/पौने = -0.25 (poune dui = 1.75).
 - Number words (Bengali/Hindi): ek/ekta/এক/एक=1, dui/duto/দুই/दो=2, tin/teen/তিন/तीन=3, char/chaar/চার/चार=4, panch/paanch/পাঁচ/पांच=5, choy/chhe/ছয়/छह=6, saat/সাত/सात=7, aath/আট/आठ=8, noy/nau/নয়/नौ=9, dosh/das/দশ/दस=10, egaro=11, baro=12, tero=13, chouddo=14, ponero/pondro=15, sholo=16, bish/bis/বিশ/बीस=20, tirish/trish/tish=30, challish=40, ponchash/pochash=50, shottor=70, ashi=80, nobboi=90, sho/so/শো/सौ=100 (dui sho=200, panch sho=500), hajar/হাজার/हज़ार=1000.
 - QUANTITY vs MONEY (very important): a number next to a unit word (5 kg, 2 litre, 3 dozen, 500 gram) is the QUANTITY. A number with taka, rupee, rupaye, rs, ₹, টাকা, रुपये, dam, daam, দাম is MONEY.
@@ -345,10 +298,25 @@ const IMAGE_PRICE_RULES = `- Price rules for images (these override any conflict
 - A price written in the image always wins over the saved price of a product.
 - A number with taka, tk, rs, ₹, /- or written in a rate or amount column is money, never "quantity".`;
 
+const extraRules = () => `- These rules override any conflicting rule above.
+- Today is ${new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })}. Dates must be YYYY-MM-DD.
+- "unit" can be any of: ${UNITS.join(', ')}. Use the closest one, else return the word as said.
+- Mixed measures become one quantity: "1 kg 500 gram" = 1.5 Kilogram, "2 bhori 4 ana" = 2.25 Bhori.
+- "10 gram 70000" for gold or silver as a rate: price 70000, priceQuantity 10, priceUnit Gram.
+- A grocery rate said beside grams or ml without a measure is per Kilogram or Liter: set priceUnit.
+- Item discount: "discount" number, "discountType" amount or percentage, "discountScope" unit (per piece) or line (whole item, default).
+- Extra discount, chhar or less on the whole bill: "billDiscount" and "billDiscountType", not the item discount.
+- "finalAmount": only when a settled total for the whole bill is said ("make it 500", "500 te dilam").
+- Making charge or majuri: "makingCharge" with "makingChargeType" perUnit (per gram), flat or percentage. Wastage: "wastagePercent".
+- Fill mrp, hsn, brand, batchNo, mfgDate, expiryDate only when said or written. In images, read the Disc, MC, MRP, HSN, Batch and Exp columns.
+- "moneyText" never contains discount, making charge or MRP.
+- "billType": "non-gst" when a bill without GST is asked, else null. "isIgst": true only for IGST or an inter-state bill.
+- "paymentNote": payment reference or due date. "remarks": any other note for the bill.`;
+
 const jsonShape = (source, kind) => {
   const head = source === 'audio' ? '"transcript":""' : '"extractedText":""';
   const bill = kind === 'purchase' ? ',"billNumber":""' : '';
-  return `{${head},"partyName":"","partyMobile":"","partyAddress":"","partyGstNumber":""${bill},"orderTaxMode":null,"items":[${ITEM_JSON}],"cancelledItems":[],"paymentMethod":"cash","paymentType":"full","paidAmount":null}`;
+  return `{${head},"partyName":"","partyMobile":"","partyAddress":"","partyGstNumber":""${bill},${EXTRA_ORDER_FIELDS},"orderTaxMode":null,"items":[${ITEM_JSON}],"cancelledItems":[],"paymentMethod":"cash","paymentType":"full","paidAmount":null}`;
 };
 
 const buildPrompt = ({ source, kind, products, parties }) => `${source === 'audio' ? AUDIO_INTRO : IMAGE_INTRO}
@@ -370,10 +338,13 @@ ${TAX_RULES}
 ${PAYMENT_RULES}
 ${source === 'audio' ? SPOKEN_PRICE_RULES : IMAGE_PRICE_RULES}
 ${MONEY_TEXT_RULE}
-${RATE_RULES}`;
+${RATE_RULES}
+${extraRules()}`;
 
 const EDIT_OPERATION_JSON =
-  '{"action":"add|update|remove","line":null,"name":"","spokenName":"","quantity":null,"quantityChange":null,"unit":null,"price":null,"lineTotal":null,"priceQuantity":null,"priceUnit":null,"moneyText":"","gstRate":null,"withTax":false,"taxMode":null}';
+  '{"action":"add|update|remove","line":null,"name":"","spokenName":"","quantity":null,"quantityChange":null,"unit":null,"price":null,"lineTotal":null,"priceQuantity":null,"priceUnit":null,"moneyText":"","gstRate":null,"withTax":false,"taxMode":null,' +
+  EXTRA_ITEM_FIELDS +
+  '}';
 
 export const buildEditPrompt = ({ lines, pendingItems, products, parties }) => {
   const billText =
@@ -387,13 +358,13 @@ export const buildEditPrompt = ({ lines, pendingItems, products, parties }) => {
     pendingItems
       .map(
         (p) =>
-          `- heard "${p.name}", qty ${p.quantity}, unit ${p.unit}, price ${p.price}, lineTotal ${p.lineTotal}, taxMode ${p.taxMode}, candidates: ${(p.candidates || []).map((c) => c.name).join(', ')}`
+          `- heard "${p.name}", qty ${p.quantity}, unit ${p.unit}, price ${p.price}, lineTotal ${p.lineTotal}, taxMode ${p.taxMode}, details ${JSON.stringify(p.extra || {})}, candidates: ${(p.candidates || []).map((c) => c.name).join(', ')}`
       )
       .join('\n') || '(none)';
 
   return `You edit an existing shop bill using the shopkeeper's voice. The speech can be Bengali, Hindi, English or a mix.
 Return ONLY JSON. All text values must be in English letters.
-{"transcript":"","operations":[${EDIT_OPERATION_JSON}],"orderTaxMode":null,"partyName":"","partyMobile":"","partyAddress":"","partyGstNumber":"","paymentMethod":null,"paymentType":null,"paidAmount":null}
+{"transcript":"","operations":[${EDIT_OPERATION_JSON}],${EXTRA_ORDER_FIELDS},"orderTaxMode":null,"partyName":"","partyMobile":"","partyAddress":"","partyGstNumber":"","paymentMethod":null,"paymentType":null,"paidAmount":null}
 
 Current bill lines:
 ${billText}
@@ -422,6 +393,8 @@ ${PAYMENT_RULES}
 ${SPOKEN_PRICE_RULES}
 ${MONEY_TEXT_RULE}
 ${RATE_RULES}
+${extraRules()}
+- For a picked waiting item, copy its discount, making charge and other details too. To remove a discount return 0.
 - If an item is already on the bill and only a price is said for it, return "update" (not "add") with "price" as the price of ONE unit. Use "lineTotal" only when the speaker says total or mot.`;
 };
 
@@ -568,39 +541,101 @@ const cleanMoney = (rows) =>
       })
     : rows;
 
-// gram is billed in kilogram, millilitre in litre
 const BIG_UNIT = { Gram: 'Kilogram', Milliliter: 'Liter' };
 
 const toBillingUnit = (row) => {
   const saidUnit = normalizeUnit(row.unit);
-  let priceUnit = normalizeUnit(row.priceUnit);
-
-  // a unit price given with gram or ml is the rate of one kg or litre
-  if (!priceUnit && BIG_UNIT[saidUnit] && row.price) priceUnit = BIG_UNIT[saidUnit];
-
-  const unit = BIG_UNIT[saidUnit] || saidUnit || BIG_UNIT[priceUnit] || priceUnit;
+  const priceUnit = normalizeUnit(row.priceUnit);
+  // grams move to kg only when the rate is per kg, so gold stays in grams
+  const unit = priceUnit && BIG_UNIT[saidUnit] === priceUnit ? priceUnit : saidUnit || priceUnit;
   if (!unit) return row;
 
   const next = { ...row, unit };
-
-  if (BIG_UNIT[saidUnit]) {
-    if (positive(row.quantity)) next.quantity = round3(Number(row.quantity) / 1000);
-    if (Number(row.quantityChange)) next.quantityChange = round3(Number(row.quantityChange) / 1000);
+  if (saidUnit && saidUnit !== unit) {
+    if (positive(row.quantity)) next.quantity = convertQty(Number(row.quantity), saidUnit, unit);
+    if (Number(row.quantityChange)) next.quantityChange = convertQty(Number(row.quantityChange), saidUnit, unit);
   }
 
   const money = row.price || row.lineTotal;
   if (priceUnit && money) {
     const measure = convertQty(positive(row.priceQuantity) || 1, priceUnit, unit);
     if (measure) {
-      next.price = round4(money / measure);
+      next.price = round6(money / measure);
       next.lineTotal = null;
     }
   }
-
   return next;
 };
 
 const applyUnits = (rows) => (Array.isArray(rows) ? rows.map(toBillingUnit) : rows);
+
+// ======================================================================
+// Discount, making charge and other bill details
+// ======================================================================
+const readDate = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(String(v)) ? String(v) : null);
+const compact = (obj) => Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== null && v !== ''));
+
+export const readExtra = (row) => {
+  const discount = readMoney(row.discount);
+  const makingCharge = readMoney(row.makingCharge);
+  return compact({
+    discount,
+    discountType: discount === null ? null : row.discountType || 'amount',
+    discountScope: discount === null ? null : row.discountScope || 'line',
+    makingCharge,
+    makingChargeType: makingCharge === null ? null : row.makingChargeType || 'flat',
+    wastagePercent: readMoney(row.wastagePercent),
+    mrp: readMoney(row.mrp),
+    hsn: cleanText(row.hsn, 10),
+    brand: cleanText(row.brand, 50),
+    batchNo: cleanText(row.batchNo, 30),
+    mfgDate: readDate(row.mfgDate),
+    expiryDate: readDate(row.expiryDate),
+  });
+};
+
+export const readOrder = (ai) => {
+  const billDiscount = readMoney(ai.billDiscount);
+  return compact({
+    billDiscount,
+    billDiscountType: billDiscount === null ? null : ai.billDiscountType || 'amount',
+    finalAmount: readMoney(ai.finalAmount),
+    deliveryAddress: cleanText(ai.deliveryAddress, 150),
+    invoiceDate: readDate(ai.invoiceDate),
+    billType: ['gst', 'non-gst'].includes(ai.billType) ? ai.billType : null,
+    isIgst: typeof ai.isIgst === 'boolean' ? ai.isIgst : null,
+    paymentNote: cleanText(ai.paymentNote, 200),
+    remarks: cleanText(ai.remarks, 300),
+  });
+};
+
+// lines with their own discount, charges or batch must not be merged
+export const hasCharges = (x) =>
+  Boolean(x && (x.discount !== undefined || x.makingCharge || x.wastagePercent || x.batchNo));
+
+// final unit price = rate + wastage + making charge
+export const priceLine = (line, base) => {
+  const x = line.extra || {};
+  const factor = line.factor || 1; // spoken units in one billing unit
+  let making = 0;
+  let price = base;
+
+  if (!line.fromTotal) {
+    const mc = x.makingCharge || 0;
+    if (x.makingChargeType === 'percentage') making = (base * mc) / 100;
+    else if (x.makingChargeType === 'perUnit') making = mc * factor;
+    else making = mc / line.qty;
+    price = base + (base * (x.wastagePercent || 0)) / 100 + making;
+  }
+
+  let discount = null;
+  if (x.discount !== undefined) {
+    if (x.discountType === 'percentage') discount = (price * x.discount) / 100;
+    else discount = x.discountScope === 'unit' ? x.discount * factor : x.discount / line.qty;
+  }
+
+  return { price: round6(price), discount, makingCharge: round2(making * line.qty) };
+};
 
 export const askAI = async ({
   source,
@@ -675,7 +710,7 @@ export const readGst = (raw, name, warnings) => {
 
 export const readTaxMode = (raw) => (raw === 'inclusive' || raw === 'exclusive' ? raw : null);
 
-const createVoiceProduct = async ({ kind, store, userId, name, price, unit, gst, taxMode }) => {
+const createVoiceProduct = async ({ kind, store, userId, name, price, unit, gst, taxMode, extra = {} }) => {
   const fy = store.currentFinancialYear;
   const inclusive = taxMode === 'inclusive';
   try {
@@ -689,7 +724,9 @@ const createVoiceProduct = async ({ kind, store, userId, name, price, unit, gst,
       purchaseGstRate: gst,
       isTaxInclusive: kind === 'sale' && inclusive,
       isPurchaseTaxInclusive: kind === 'purchase' && inclusive,
-      mrp: 0,
+      mrp: extra.mrp || 0,
+      hsn: extra.hsn || '',
+      brand: extra.brand || '',
       currentStock: 0,
       status: 'active',
       tags: ['voice-created'],
@@ -709,7 +746,7 @@ const createVoiceProduct = async ({ kind, store, userId, name, price, unit, gst,
 const addLine = (lines, key, entry) => {
   const r = lines.get(key);
   if (r) {
-    r.qty = round3(r.qty + entry.qty);
+    r.qty = round6(r.qty + entry.qty);
     if (entry.price) r.price = entry.price;
   } else {
     lines.set(key, entry);
@@ -719,7 +756,7 @@ const addLine = (lines, key, entry) => {
 export const sameUnit = (a, b) => clean(a) === clean(b);
 
 // unit said by the speaker:
-// known unit -> database name ("kg" -> "Kilogram"), unknown -> kept as said ("packet" -> "Packet")
+// known unit -> database name ("kg" -> "Kilogram"), unknown -> kept as said
 export const spokenUnit = (raw) => {
   const text = String(raw || '').trim();
   if (!text) return { unit: null, custom: false };
@@ -731,8 +768,8 @@ export const spokenUnit = (raw) => {
   return custom ? { unit: custom, custom: true } : { unit: null, custom: false };
 };
 
-// returns { lines, warnings }
-// line = { p, name, qty, price, unit, gst, isNew }   (price = ONE unit, p = null if a new product could not be saved)
+// returns { lines, warnings, pendingItems }
+// line = { p, name, qty, price, unit, gst, isNew, extra }   (price = ONE unit, p = null if a new product could not be saved)
 export const resolveItems = async ({ kind, store, userId, products, rows, cancelled, orderTaxMode }) => {
   const lines = new Map();
   const warnings = [];
@@ -754,9 +791,12 @@ export const resolveItems = async ({ kind, store, userId, products, rows, cancel
       continue;
     }
 
+    const extra = readExtra(row);
     let price = positive(row.price);
     const lineTotal = positive(row.lineTotal);
-    if (!price && lineTotal) price = round4(lineTotal / qty);
+    const fromTotal = !price && Boolean(lineTotal);
+    const spokenQty = qty;
+    if (fromTotal) price = round6(lineTotal / qty);
 
     const spoken = spokenUnit(row.unit);
     let unit = spoken.unit;
@@ -777,6 +817,7 @@ export const resolveItems = async ({ kind, store, userId, products, rows, cancel
         lineTotal,
         gstRate: saidGst,
         taxMode,
+        extra,
         candidates: match.candidates.map((p) => ({
           productId: String(p._id),
           name: p.name,
@@ -787,6 +828,8 @@ export const resolveItems = async ({ kind, store, userId, products, rows, cancel
       warnings.push(`"${name}" was not added. Did you mean: ${match.candidates.map((p) => p.name).join(', ')}?`);
       continue;
     }
+
+    const tag = hasCharges(extra) ? `|${lines.size}` : '';
 
     if (match) {
       const p = match.product;
@@ -799,7 +842,7 @@ export const resolveItems = async ({ kind, store, userId, products, rows, cancel
         const converted = convertQty(qty, unit, pUnit);
         if (converted && converted > 0) {
           warnings.push(`"${p.name}": ${qty} ${unit} converted to ${converted} ${pUnit}`);
-          if (price) price = round4((price * qty) / converted);
+          if (price) price = round6((price * qty) / converted);
           qty = converted;
           unit = pUnit;
         } else {
@@ -828,7 +871,7 @@ export const resolveItems = async ({ kind, store, userId, products, rows, cancel
         );
       }
 
-      addLine(lines, `${p._id}|${clean(unit)}|${taxMode}`, {
+      addLine(lines, `${p._id}|${clean(unit)}|${taxMode}${tag}`, {
         p,
         name: p.name,
         qty,
@@ -837,14 +880,17 @@ export const resolveItems = async ({ kind, store, userId, products, rows, cancel
         gst,
         taxMode,
         isNew: false,
+        extra,
+        fromTotal,
+        factor: spokenQty / qty,
       });
       continue;
     }
 
     unit = unit || DEFAULT_UNIT;
     const gst = saidGst !== null ? saidGst : withTax ? DEFAULT_GST : 0;
-    const newKey = `new:${clean(name)}|${clean(unit)}|${taxMode}`;
-    const unsavedLine = { p: null, name, qty, price, unit, gst, taxMode, isNew: true };
+    const newKey = `new:${clean(name)}|${clean(unit)}|${taxMode}${tag}`;
+    const unsavedLine = { p: null, name, qty, price, unit, gst, taxMode, isNew: true, extra, fromTotal };
 
     const batchStore = !!(store.settings?.batchTracking || store.settings?.batchNumberTracking);
     if (kind === 'sale' && batchStore) {
@@ -862,7 +908,7 @@ export const resolveItems = async ({ kind, store, userId, products, rows, cancel
 
     let savedProduct = null;
     try {
-      savedProduct = await createVoiceProduct({ kind, store, userId, name, price, unit, gst, taxMode });
+      savedProduct = await createVoiceProduct({ kind, store, userId, name, price, unit, gst, taxMode, extra });
     } catch (err) {
       console.error('[voice] product create failed:', err.message);
     }
@@ -880,7 +926,7 @@ export const resolveItems = async ({ kind, store, userId, products, rows, cancel
     } else {
       warnings.push(`Product "${p.name}" already exists, used`);
     }
-    addLine(lines, `${p._id}|${clean(unit)}|${taxMode}`, {
+    addLine(lines, `${p._id}|${clean(unit)}|${taxMode}${tag}`, {
       p,
       name: p.name,
       qty,
@@ -889,6 +935,8 @@ export const resolveItems = async ({ kind, store, userId, products, rows, cancel
       gst: savedProduct.created ? gst : productGst(kind, p),
       taxMode,
       isNew: savedProduct.created,
+      extra,
+      fromTotal,
     });
   }
 

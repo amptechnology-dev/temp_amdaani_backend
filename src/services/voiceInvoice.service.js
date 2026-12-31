@@ -6,8 +6,8 @@ import {
   PAYMENT_TYPES,
   DEFAULT_GST,
   round2,
-  round3,
   round4,
+  round6,
   positive,
   clean,
   fyCode,
@@ -17,6 +17,10 @@ import {
   spokenUnit,
   readGst,
   readTaxMode,
+  readExtra,
+  readOrder,
+  hasCharges,
+  priceLine,
   loadContext,
   askAI,
   buildEditPrompt,
@@ -77,7 +81,7 @@ const applyStockLimits = (store, lines) => {
     }
 
     const available = free.get(id);
-    free.set(id, Math.max(0, round3(available - need)));
+    free.set(id, Math.max(0, round6(available - need)));
     if (need <= available) continue;
 
     issues.push({
@@ -87,7 +91,7 @@ const applyStockLimits = (store, lines) => {
       unit: pUnit,
       requested: need,
       available,
-      shortfall: round3(need - available),
+      shortfall: round6(need - available),
       message: `Only ${available} ${pUnit} of "${p.name}" is in stock, you want ${need} ${pUnit}. ${ending}`,
     });
   }
@@ -101,9 +105,13 @@ const assembleInvoice = async (store, lines, meta, warnings) => {
   let gstTotal = 0;
 
   for (const line of lines) {
-    const { p, name, qty, unit, gst, isNew, taxMode } = line;
+    const { p, name, qty, unit, isNew, taxMode } = line;
+    const x = line.extra || {};
+    const gst = meta.billType === 'non-gst' ? 0 : line.gst;
     const spokenPrice = line.price;
-    const price = spokenPrice ?? Number(p?.sellingPrice || 0);
+    const base = spokenPrice ?? Number(p?.sellingPrice || 0);
+    const priced = priceLine(line, base);
+    const price = priced.price;
     const inclusive = taxMode ? taxMode === 'inclusive' : Boolean(p?.isTaxInclusive);
 
     const productDiscount =
@@ -112,7 +120,7 @@ const assembleInvoice = async (store, lines, meta, warnings) => {
         : p.discountType === 'percentage'
           ? (price * Number(p.discountPercentage || 0)) / 100
           : Number(p.discountPrice || 0);
-    const discount = line.discount ?? productDiscount;
+    const discount = priced.discount ?? line.discount ?? productDiscount;
 
     const net = Math.max(0, price - discount) * qty;
     const total = round2(inclusive ? net : net * (1 + gst / 100));
@@ -125,18 +133,46 @@ const assembleInvoice = async (store, lines, meta, warnings) => {
       productId: p ? String(p._id) : null,
       isNewProduct: p ? Boolean(isNew) : true,
       name: p ? p.name : name,
-      hsn: p?.hsn || '',
+      hsn: x.hsn || p?.hsn || '',
       unit,
-      mrp: p?.mrp || null,
+      mrp: x.mrp || p?.mrp || null,
+      batchNo: x.batchNo || '',
+      mfgDate: x.mfgDate || null,
+      expiryDate: x.expiryDate || null,
       sellingPrice: price,
       gstRate: gst,
       isTaxInclusive: inclusive,
       quantity: qty,
-      discount: round2(discount),
+      discount: round6(discount),
+      ...(x.makingCharge || x.wastagePercent
+        ? {
+            baseRate: base,
+            makingRate: x.makingChargeType === 'perUnit' ? x.makingCharge * (line.factor || 1) : x.makingCharge || 0,
+            makingChargeType: x.makingChargeType || 'flat',
+            wastagePercent: x.wastagePercent || 0,
+            makingCharge: priced.makingCharge,
+          }
+        : {}),
       total,
     });
   }
 
+  let billDiscount =
+    meta.billDiscountType === 'percentage' ? (subTotal * (meta.billDiscount || 0)) / 100 : meta.billDiscount || 0;
+  if (meta.finalAmount) billDiscount = subTotal - meta.finalAmount;
+  billDiscount = round2(Math.min(Math.max(0, billDiscount), subTotal));
+
+  const share = subTotal > 0 ? billDiscount / subTotal : 0;
+  subTotal = 0;
+  gstTotal = 0;
+  for (const item of items) {
+    const billShare = Math.max(0, item.sellingPrice - item.discount) * share;
+    item.billShare = round6(billShare);
+    item.discount = round6(item.discount + billShare);
+    item.total = round2(item.total * (1 - share));
+    subTotal += item.total;
+    gstTotal += item.total - item.total / (1 + item.gstRate / 100);
+  }
   const grandTotal = Math.round(subTotal);
   const paid = paidAmountFor(meta, grandTotal);
 
@@ -146,23 +182,28 @@ const assembleInvoice = async (store, lines, meta, warnings) => {
 
   return {
     invoiceNumber: await nextInvoiceNumber(store),
+    invoiceDate: meta.invoiceDate || new Date(),
     customer: meta.customerId || null,
     customerName: meta.customerName,
     customerMobile: meta.customerMobile,
     customerAddress: meta.customerAddress,
     customerGstNumber: meta.customerGstNumber,
-    type: 'gst',
-    isIgst: false,
+    deliveryAddress: meta.deliveryAddress || '',
+    type: meta.billType || 'gst',
+    isIgst: Boolean(meta.isIgst),
     items,
     subTotal: round2(subTotal),
     gstTotal: round2(gstTotal),
     discountTotal: 0,
+    billDiscount,
     roundOff: round2(grandTotal - subTotal),
     grandTotal,
     amountPaid: paid,
     amountDue: round2(grandTotal - paid),
     paymentStatus: paid >= grandTotal ? 'paid' : paid > 0 ? 'partial' : 'unpaid',
     paymentMethod: meta.paymentMethod,
+    paymentNote: meta.paymentNote || '',
+    remarks: meta.remarks || '',
   };
 };
 
@@ -217,6 +258,7 @@ const draftFromAI = async (store, userId, products, customers, ai) => {
     paymentMethod: PAYMENT_METHODS.includes(ai.paymentMethod) ? ai.paymentMethod : 'cash',
     paymentType: PAYMENT_TYPES.includes(ai.paymentType) ? ai.paymentType : 'full',
     paidAmount: ai.paidAmount ?? null,
+    ...readOrder(ai),
   };
 
   const invoice = await assembleInvoice(store, stock.lines, meta, warnings);
@@ -297,12 +339,14 @@ const linesFromDraft = (items, products) =>
     p: products.find((p) => String(p._id) === String(item.product || item.productId)) || null,
     name: String(item.name || ''),
     qty: Number(item.quantity) || 1,
-    price: Number(item.sellingPrice) || 0,
+    price: Number(item.baseRate ?? item.sellingPrice) || 0,
     unit: item.unit,
     gst: Number(item.gstRate) || 0,
     isNew: Boolean(item.isNewProduct),
     taxMode: item.isTaxInclusive ? 'inclusive' : 'exclusive',
-    discount: Number(item.discount) || 0,
+    discount: Math.max(0, (Number(item.discount) || 0) - (Number(item.billShare) || 0)),
+    // discount is already per unit in line.discount, so it is not read again
+    extra: readExtra({ ...item, discount: null, makingCharge: item.makingRate }),
   }));
 
 const nameHas = (fullName, said) => {
@@ -329,9 +373,12 @@ const applyUpdate = (line, op, warnings) => {
     const factor = convertQty(1000, unit, line.unit);
     if (factor) {
       const ratio = factor / 1000; // one new unit expressed in old units
-      line.price = round4(line.price * ratio);
+      line.price = round6(line.price * ratio);
       line.discount = round4(line.discount * ratio);
-      if (!newQty) line.qty = round3(line.qty / ratio);
+      if (line.extra?.makingChargeType === 'perUnit') {
+        line.extra.makingCharge = round6(line.extra.makingCharge * ratio);
+      }
+      if (!newQty) line.qty = round6(line.qty / ratio);
     } else if (!price && !lineTotal) {
       warnings.push(`"${line.name}": unit changed to ${unit}, please check the price`);
     }
@@ -339,7 +386,7 @@ const applyUpdate = (line, op, warnings) => {
   }
 
   if (newQty) line.qty = newQty;
-  else if (Number(op.quantityChange)) line.qty = round3(line.qty + Number(op.quantityChange));
+  else if (Number(op.quantityChange)) line.qty = round6(line.qty + Number(op.quantityChange));
 
   if (line.qty <= 0) {
     line.removed = true;
@@ -347,8 +394,9 @@ const applyUpdate = (line, op, warnings) => {
   }
 
   if (price || lineTotal) {
-    line.price = price || round4(lineTotal / line.qty);
+    line.price = price || round6(lineTotal / line.qty);
     line.discount = 0;
+    line.fromTotal = !price;
   }
 
   const gst = readGst(op.gstRate, line.name, warnings);
@@ -356,6 +404,8 @@ const applyUpdate = (line, op, warnings) => {
 
   const taxMode = readTaxMode(op.taxMode);
   if (taxMode) line.taxMode = taxMode;
+
+  line.extra = { ...line.extra, ...readExtra(op) };
 };
 
 const effectiveTaxMode = (line) => line.taxMode || (line.p?.isTaxInclusive ? 'inclusive' : 'exclusive');
@@ -367,6 +417,10 @@ const mergeAdded = (lines, added) => {
         !l.removed &&
         l.p &&
         next.p &&
+        !hasCharges(next.extra) &&
+        !l.extra?.makingCharge &&
+        !l.extra?.wastagePercent &&
+        !l.extra?.batchNo &&
         String(l.p._id) === String(next.p._id) &&
         sameUnit(l.unit, next.unit) &&
         effectiveTaxMode(l) === effectiveTaxMode(next)
@@ -376,7 +430,7 @@ const mergeAdded = (lines, added) => {
       lines.push(next);
       continue;
     }
-    same.qty = round3(same.qty + next.qty);
+    same.qty = round6(same.qty + next.qty);
     if (next.price) {
       same.price = next.price;
       same.discount = 0;
@@ -484,11 +538,9 @@ export const editVoiceDraft = async (storeId, userId, file, subscription, rawDra
 
   const oldType =
     current.paymentStatus === 'unpaid' ? 'unpaid' : current.paymentStatus === 'partial' ? 'partial' : 'full';
-  const newType = PAYMENT_TYPES.includes(ai.paymentType)
-    ? ai.paymentType
-    : positive(ai.paidAmount)
-      ? 'partial'
-      : null;
+  const newType = PAYMENT_TYPES.includes(ai.paymentType) ? ai.paymentType : positive(ai.paidAmount) ? 'partial' : null;
+
+  const orderChanges = readOrder(ai);
 
   const meta = {
     customerId: found ? (found.party ? String(found.party._id) : null) : current.customer,
@@ -499,10 +551,27 @@ export const editVoiceDraft = async (storeId, userId, file, subscription, rawDra
     paymentMethod: PAYMENT_METHODS.includes(ai.paymentMethod) ? ai.paymentMethod : current.paymentMethod || 'cash',
     paymentType: newType || oldType,
     paidAmount: newType ? ai.paidAmount : current.amountPaid,
+    billDiscount: Number(current.billDiscount) || 0,
+    billDiscountType: 'amount',
+    deliveryAddress: current.deliveryAddress || '',
+    invoiceDate: current.invoiceDate,
+    billType: current.type,
+    isIgst: Boolean(current.isIgst),
+    paymentNote: current.paymentNote || '',
+    remarks: current.remarks || '',
+    ...orderChanges,
   };
 
   const assembled = await assembleInvoice(store, activeLines, meta, warnings);
-  if (!operations.length && !ai.partyName && !ai.partyMobile && !ai.paymentMethod && !newType && !orderTaxMode) {
+  if (
+    !operations.length &&
+    !ai.partyName &&
+    !ai.partyMobile &&
+    !ai.paymentMethod &&
+    !newType &&
+    !orderTaxMode &&
+    !Object.keys(orderChanges).length
+  ) {
     warnings.push('No change understood. Please try again.');
   }
 
@@ -518,7 +587,6 @@ export const editVoiceDraft = async (storeId, userId, file, subscription, rawDra
       ...current,
       ...assembled,
       invoiceNumber: current.invoiceNumber || assembled.invoiceNumber,
-      isIgst: Boolean(current.isIgst),
     },
     aiBilling: billing,
   };

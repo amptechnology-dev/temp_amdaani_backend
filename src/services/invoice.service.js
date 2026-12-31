@@ -1,5 +1,5 @@
 import { Invoice } from '../models/invoice.model.js';
-import { findOrCreateProduct } from '../services/product.service.js';
+import { findOrCreateProduct,withStockQty } from '../services/product.service.js';
 import { findOrCreateCustomer } from '../services/customer.service.js';
 import { ApiError } from '../utils/responseHandler.js';
 import mongoose from 'mongoose';
@@ -26,6 +26,9 @@ import {
 } from './batch.service.js';
 const AUTO_BILL_SOURCES = ['voice', 'image'];
 import { assertNoReturns, getReturnGstRows, deductReturnedItems } from './return.service.js';
+import { StockTransactionType } from '../config/constants.js';
+import { stockQtyOf, perStockUnit } from '../utils/units.js';
+
 
 export const createInvoice = async (data) => {
   const { items = [] } = data;
@@ -54,15 +57,10 @@ export const createInvoice = async (data) => {
     let invoiceItems = [];
     for (const item of items) {
       const productId = await findOrCreateProduct(data.store, item, session);
-
-      if (productId) {
-        const product = await Product.findById(productId).session(session);
-        if (!product) throw new ApiError(404, `Product not found: ${item.name}`);
-      }
-      invoiceItems.push({ ...item, ...(productId ? { product: productId } : {}) });
+      invoiceItems.push({ ...item, product: productId });
     }
+    invoiceItems = await withStockQty(invoiceItems, session);
 
-    // Batch user er voice/image bill: stock na thakle ekhanei block
     if (batchOn && AUTO_BILL_SOURCES.includes(data.billingSource)) {
       invoiceItems = await assignFefoBatches({ storeId: data.store, items: invoiceItems }, session);
     }
@@ -96,7 +94,6 @@ export const createInvoice = async (data) => {
       customer: customerId,
       userId: data.userId,
       deliveryAddress: data.deliveryAddress?.trim() || '',
-
       name: store.name,
       tagline: store.tagline,
       ownershipType: store.ownershipType,
@@ -105,7 +102,6 @@ export const createInvoice = async (data) => {
       registrationNo: store.registrationNo,
       contactNo: store.contactNo,
       email: store.email,
-
       address: {
         street: store.address?.street,
         city: store.address?.city,
@@ -113,7 +109,6 @@ export const createInvoice = async (data) => {
         country: store.address?.country || 'IN',
         postalCode: store.address?.postalCode,
       },
-
       bankDetails: {
         bankName: store.bankDetails?.bankName,
         accountNo: store.bankDetails?.accountNo,
@@ -122,7 +117,6 @@ export const createInvoice = async (data) => {
         branch: store.bankDetails?.branch,
         upiId: store.bankDetails?.upiId,
       },
-
       settings: {
         invoicePrefix: data.settings?.invoicePrefix || store.settings?.invoicePrefix || 'INV',
         invoiceStartNumber: data.settings?.invoiceStartNumber || store.settings?.invoiceStartNumber || 1,
@@ -132,7 +126,6 @@ export const createInvoice = async (data) => {
         purchaseOrderManagement:
           data.settings?.purchaseOrderManagement ?? store.settings?.purchaseOrderManagement ?? false,
       },
-
       logoUrl: store.logoUrl,
       signatureUrl: store.signatureUrl,
       isActive: store.isActive,
@@ -168,7 +161,6 @@ export const createInvoice = async (data) => {
 
 export const updateInvoice = async (invoiceId, data, user = null) => {
   const { items = [] } = data;
-
   if (!items.length) {
     throw new ApiError(400, 'Invalid invoice items!', {
       source: 'body',
@@ -178,7 +170,6 @@ export const updateInvoice = async (invoiceId, data, user = null) => {
   }
 
   const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
-
   const session = await mongoose.startSession();
 
   try {
@@ -187,7 +178,6 @@ export const updateInvoice = async (invoiceId, data, user = null) => {
     const invoice = await Invoice.findById(invoiceId).session(session);
     if (!invoice) throw new ApiError(404, 'Invoice not found');
 
-    // Return thakle edit block
     await assertNoReturns(invoice._id, session);
 
     const allowNegativeStock =
@@ -197,19 +187,16 @@ export const updateInvoice = async (invoiceId, data, user = null) => {
     if (invoice.isLocked) {
       throw new ApiError(400, 'Invoice created from a Proforma Invoice cannot be edited.');
     }
-
     if (invoice.ewayBill?.status === 'active') {
       throw new ApiError(400, 'This invoice has an active E-way bill and cannot be edited.', [
         { source: 'params', field: 'id', message: 'Cancel the E-way bill first to edit this invoice.' },
       ]);
     }
 
-    // Due payment receive hoye gele edit kora jabe na
     const { initials, activeInitial, activeDues, dueCollectedAmount } = await splitInvoicePayments(
       invoice._id,
       session
     );
-
     if (activeDues.length > 0) {
       throw new ApiError(400, 'This invoice cannot be edited because a due payment has already been received.', [
         {
@@ -220,34 +207,27 @@ export const updateInvoice = async (invoiceId, data, user = null) => {
       ]);
     }
 
-    // Step 1: Build invoice items
-    const invoiceItems = [];
-
+    let invoiceItems = [];
     for (const item of items) {
       const productId = await findOrCreateProduct(invoice.store, item, session);
-
-      if (!productId) {
-        console.warn(`[updateInvoice] No productId resolved for item: "${item.name}"`);
-      }
-
-      invoiceItems.push({ ...item, product: productId ?? item.product ?? null });
+      invoiceItems.push({ ...item, product: productId });
     }
+    invoiceItems = await withStockQty(invoiceItems, session);
 
-    // Stock check
     const alreadyReserved = new Map();
-    if (invoice.status !== 'cancelled') {
-      for (const oldItem of invoice.items || []) {
-        if (!oldItem.product) continue;
-        const pid = String(oldItem.product);
-        alreadyReserved.set(pid, (alreadyReserved.get(pid) || 0) + Number(oldItem.quantity || 0));
-      }
+    const sold = await StockTransaction.find({
+      saleId: invoice._id,
+      transactionType: StockTransactionType.SALE,
+    }).session(session);
+    for (const t of sold) {
+      const pid = String(t.product);
+      alreadyReserved.set(pid, (alreadyReserved.get(pid) || 0) + t.quantity);
     }
 
     if (!allowNegativeStock) {
       await assertSufficientStock({ storeId: invoice.store, items: invoiceItems, session, alreadyReserved });
     }
 
-    // Step 2: Update or re-link customer
     const customerId = await findOrCreateCustomer(
       invoice.store,
       {
@@ -265,28 +245,21 @@ export const updateInvoice = async (invoiceId, data, user = null) => {
       session
     );
 
-    // Step 3: Reverse old stock
     await reverseStockAfterSale(invoice, session);
     await restoreBatchesForSale(invoice, session);
 
-    // Step 4: Paid / due / status
     const grandTotal = round2(data.grandTotal ?? invoice.grandTotal ?? 0);
     const requestedPaid =
       data.amountPaid !== undefined && data.amountPaid !== null
         ? round2(data.amountPaid)
         : round2(invoice.amountPaid || 0);
 
-    if (requestedPaid < 0) {
-      throw new ApiError(400, 'Paid amount cannot be negative.');
-    }
-    if (requestedPaid > grandTotal + 0.01) {
-      throw new ApiError(400, 'Paid amount cannot exceed the grand total.');
-    }
+    if (requestedPaid < 0) throw new ApiError(400, 'Paid amount cannot be negative.');
+    if (requestedPaid > grandTotal + 0.01) throw new ApiError(400, 'Paid amount cannot exceed the grand total.');
 
     const amountDue = round2(Math.max(grandTotal - requestedPaid, 0));
     const paymentStatus = requestedPaid <= 0 ? 'unpaid' : amountDue <= 0 ? 'paid' : 'partial';
 
-    // Step 5: Update invoice fields
     invoice.set({
       ...data,
       items: invoiceItems,
@@ -298,12 +271,10 @@ export const updateInvoice = async (invoiceId, data, user = null) => {
     });
     await invoice.save({ session });
 
-    // Step 6: Initial payment transaction update
     if (activeInitial) {
       const $set = { amount: requestedPaid, isInitial: true };
       if (data.paymentMethod) $set.paymentMethod = data.paymentMethod;
       if (data.paymentNote !== undefined) $set.note = data.paymentNote || '';
-
       await Transaction.updateOne({ _id: activeInitial._id }, { $set }, { session });
     } else if (requestedPaid > 0 || initials.length === 0) {
       await createTransaction(
@@ -320,17 +291,13 @@ export const updateInvoice = async (invoiceId, data, user = null) => {
       );
     }
 
-    await createupdateStockAfterSale({ ...data, _id: invoice._id, items: invoiceItems }, session, {
-      allowNegativeStock,
-    });
+    await createupdateStockAfterSale(invoice, session, { allowNegativeStock });
     await allocateBatchesForSale(invoice, session);
 
     await session.commitTransaction();
     return invoice;
   } catch (error) {
-    if (session.inTransaction()) {
-      await session.abortTransaction();
-    }
+    if (session.inTransaction()) await session.abortTransaction();
     throw handleDuplicateKeyError(error) || error;
   } finally {
     await session.endSession();
@@ -444,6 +411,7 @@ export const getInvoiceById = async (id) => {
         email: 1,
         address: 1,
         bankDetails: 1,
+        billDiscount: 1,
         settings: 1,
         logoUrl: 1,
         signatureUrl: 1,
@@ -848,6 +816,7 @@ export const getLastInvoice = async (store) => {
         email: 1,
         address: 1,
         bankDetails: 1,
+        billDiscount: 1,
         settings: 1,
         logoUrl: 1,
         signatureUrl: 1,
@@ -1091,7 +1060,7 @@ export const getProfitLossReport = async ({ store, startDate, endDate, productId
 
   const invoices = await Invoice.find(query)
     .select(
-      'invoiceNumber invoiceDate customerName customerMobile items._id items.product items.name items.quantity items.sellingPrice items.gstRate items.isTaxInclusive items.total'
+      'invoiceNumber invoiceDate customerName customerMobile items._id items.product items.name items.quantity items.stockQty items.sellingPrice items.gstRate items.isTaxInclusive items.total'
     )
     .sort({ invoiceDate: 1 })
     .maxTimeMS(30000)
@@ -1107,12 +1076,12 @@ export const getProfitLossReport = async ({ store, startDate, endDate, productId
 
   const unitCost = (item) => {
     const gst = Number(item.gstRate || 0);
-    const qty = Math.max(1, Number(item.quantity || 1));
+    const qty = stockQtyOf(item) > 0 ? stockQtyOf(item) : 1;
     const total = Number(item.total || 0);
     const divisor = 1 + gst / 100;
     if (total > 0) return { excl: total / divisor / qty, incl: total / qty };
 
-    const rate = Number(item.rate || 0);
+    const rate = perStockUnit(item, item.rate);
     const inclusive = item.isPurchaseTaxInclusive ?? item.isTaxInclusive ?? false;
     const discount =
       item.purchaseDiscountType === 'percentage'
@@ -1132,7 +1101,7 @@ export const getProfitLossReport = async ({ store, startDate, endDate, productId
 
     const cursor = Purchase.find(q)
       .select(
-        'createdAt items.product items.rate items.gstRate items.quantity items.total items.isPurchaseTaxInclusive items.isTaxInclusive items.purchaseDiscount items.purchaseDiscountType items.purchaseDiscountPercentage'
+        'createdAt items.product items.rate items.unit items.stockQty items.gstRate items.quantity items.total items.isPurchaseTaxInclusive items.isTaxInclusive items.purchaseDiscount items.purchaseDiscountType items.purchaseDiscountPercentage'
       )
       .sort({ createdAt: -1 })
       .allowDiskUse(true)
@@ -1169,7 +1138,7 @@ export const getProfitLossReport = async ({ store, startDate, endDate, productId
       const saleExcl = hasTotal ? total / divisor / qty : it.isTaxInclusive ? sp / divisor : sp;
       const saleIncl = hasTotal ? total / qty : it.isTaxInclusive ? sp : sp * divisor;
       const cost = (it.product && costs.get(String(it.product))) || { excl: 0, incl: 0 };
-      const costQty = qty + (it.damagedQty || 0); // noshto maler cost loss
+      const costQty = stockQtyOf(it) + (it.damagedQty || 0);
 
       const line = {
         totalSales: round2(saleExcl * qty),
@@ -1192,7 +1161,7 @@ export const getProfitLossReport = async ({ store, startDate, endDate, productId
         });
       }
       const p = productMap.get(key);
-      p.quantitySold += qty;
+      p.quantitySold += stockQtyOf(it);
       p.invoiceIds.add(String(inv._id));
       addTo(p, line);
     }
@@ -1216,7 +1185,7 @@ export const getProfitLossReport = async ({ store, startDate, endDate, productId
       return {
         productId: id,
         productName,
-        quantitySold: parseFloat(quantitySold.toFixed(3)),
+        quantitySold: parseFloat(quantitySold.toFixed(6)),
         invoiceCount: invoiceIds.size,
         ...t,
         marginPercent: margin(t.profitLoss, t.totalSales),
@@ -1330,34 +1299,14 @@ const getFinancialYearDateRange = (financialYear) => {
 
 export const getStockBalance = async (filters = {}) => {
   const { store, itemName, transactionType, minStock, maxStock, financialYear } = filters;
-
   const storeId = new mongoose.Types.ObjectId(String(store));
+  const { startDate, endDate } = financialYear ? getFinancialYearDateRange(financialYear) : {};
+  const inFy = (field) => (startDate && endDate ? { [field]: { $gte: startDate, $lte: endDate } } : {});
+  const stockQty = { $ifNull: ['$items.stockQty', '$items.quantity'] };
 
-  const { startDate: fyStartDate, endDate: fyEndDate } = financialYear
-    ? getFinancialYearDateRange(financialYear)
-    : { startDate: null, endDate: null };
+  const productMatch = { store: storeId, status: { $ne: 'cancelled' } };
+  if (itemName?.trim()) productMatch.name = { $regex: escapeRegex(itemName.trim()), $options: 'i' };
 
-  // ===================
-  // PRODUCT FILTER
-  // ===================
-  const productMatch = {
-    store: storeId,
-    status: { $ne: 'cancelled' },
-  };
-
-  if (itemName && itemName.trim()) {
-    productMatch.name = {
-      $regex: itemName.trim(),
-      $options: 'i',
-    };
-  }
-
-  // Transaction types that already have their own dedicated report column.
-  // Everything else logged in `stocktransactions` (ADJUSTMENT, STOCK_CORRECTION,
-  // NEW_PURCHASE, FREE_STOCK, INTERNAL_USE, STOCK_REDUCE, or any future/unknown
-  // reason type) is treated as a generic adjustment, signed by its `direction`
-  // field. This avoids the old bug where a hardcoded whitelist silently dropped
-  // any type it didn't explicitly know about (e.g. plain "ADJUSTMENT").
   const NON_ADJUSTMENT_TYPES = [
     'DAMAGE',
     'EXPIRED',
@@ -1368,12 +1317,27 @@ export const getStockBalance = async (filters = {}) => {
     'OPENINGSTOCK',
   ];
 
+  const first = (path) => ({ $ifNull: [{ $arrayElemAt: [path, 0] }, 0] });
+  const sumType = (type) => ({
+    $sum: {
+      $map: {
+        input: '$transactions',
+        as: 'tx',
+        in: { $cond: [{ $eq: ['$$tx.transactionType', type] }, '$$tx.quantity', 0] },
+      },
+    },
+  });
+  const typeFields = {
+    DAMAGE: 'damageQty',
+    EXPIRED: 'expiredQty',
+    PURCHASE: 'purchaseQty',
+    SALE: 'saleQty',
+    PURCHASE_RETURN: 'returnOutQty',
+    SALE_RETURN: 'returnInQty',
+  };
+
   const data = await Product.aggregate([
     { $match: productMatch },
-
-    // ===================
-    // OPENING STOCK QTY & VALUE
-    // ===================
     {
       $addFields: {
         _fyStock: {
@@ -1392,86 +1356,51 @@ export const getStockBalance = async (filters = {}) => {
     },
     {
       $addFields: {
-        // Opening stock quantity for this FY
         openingStock: { $ifNull: ['$_fyStock.stock', 0] },
-
-        // Opening stock value for this FY
         openingStockValue: { $ifNull: ['$_fyStock.value', 0] },
       },
     },
-
-    // ===================
-    // PURCHASE TABLE
-    // ===================
     {
       $lookup: {
         from: 'purchases',
         let: { productId: '$_id' },
         pipeline: [
-          {
-            $match: {
-              store: storeId,
-              status: { $ne: 'cancelled' },
-              ...(fyStartDate && fyEndDate ? { date: { $gte: fyStartDate, $lte: fyEndDate } } : {}),
-            },
-          },
+          { $match: { store: storeId, status: { $ne: 'cancelled' }, ...inFy('date') } },
           { $unwind: '$items' },
-          {
-            $match: {
-              $expr: { $eq: ['$items.product', '$$productId'] },
-            },
-          },
+          { $match: { $expr: { $eq: ['$items.product', '$$productId'] } } },
           {
             $group: {
               _id: null,
-              totalQty: { $sum: '$items.quantity' },
-              totalValue: {
-                $sum: { $multiply: ['$items.quantity', '$items.rate'] },
+              totalQty: { $sum: stockQty },
+              totalValue: { $sum: { $multiply: ['$items.quantity', '$items.rate'] } },
+              lastPurchaseRate: {
+                $last: {
+                  $cond: [
+                    { $gt: ['$items.stockQty', 0] },
+                    { $divide: [{ $multiply: ['$items.rate', '$items.quantity'] }, '$items.stockQty'] },
+                    '$items.rate',
+                  ],
+                },
               },
-              // Last purchase rate — used for currentStockValue
-              lastPurchaseRate: { $last: '$items.rate' },
             },
           },
         ],
         as: 'purchaseData',
       },
     },
-
-    // ===================
-    // SALES TABLE
-    // ===================
     {
       $lookup: {
         from: 'invoices',
         let: { productId: '$_id' },
         pipeline: [
-          {
-            $match: {
-              store: storeId,
-              status: { $ne: 'cancelled' },
-              ...(fyStartDate && fyEndDate ? { invoiceDate: { $gte: fyStartDate, $lte: fyEndDate } } : {}),
-            },
-          },
+          { $match: { store: storeId, status: { $ne: 'cancelled' }, ...inFy('invoiceDate') } },
           { $unwind: '$items' },
-          {
-            $match: {
-              $expr: { $eq: ['$items.product', '$$productId'] },
-            },
-          },
-          {
-            $group: {
-              _id: null,
-              qty: { $sum: '$items.quantity' },
-            },
-          },
+          { $match: { $expr: { $eq: ['$items.product', '$$productId'] } } },
+          { $group: { _id: null, qty: { $sum: stockQty } } },
         ],
         as: 'salesData',
       },
     },
-
-    // ===================
-    // STOCK TRANSACTIONS
-    // ===================
     {
       $lookup: {
         from: 'stocktransactions',
@@ -1483,9 +1412,7 @@ export const getStockBalance = async (filters = {}) => {
                 $and: [
                   { $eq: ['$product', '$$productId'] },
                   { $eq: ['$store', storeId] },
-                  ...(fyStartDate && fyEndDate
-                    ? [{ $gte: ['$date', fyStartDate] }, { $lte: ['$date', fyEndDate] }]
-                    : []),
+                  ...(startDate && endDate ? [{ $gte: ['$date', startDate] }, { $lte: ['$date', endDate] }] : []),
                 ],
               },
             },
@@ -1494,84 +1421,16 @@ export const getStockBalance = async (filters = {}) => {
         as: 'transactions',
       },
     },
-
-    // ===================
-    // CALCULATIONS
-    // ===================
     {
       $addFields: {
-        // ---------- Quantities from lookups ----------
-        purchaseQty: {
-          $ifNull: [{ $arrayElemAt: ['$purchaseData.totalQty', 0] }, 0],
-        },
-        purchaseTotalValue: {
-          $ifNull: [{ $arrayElemAt: ['$purchaseData.totalValue', 0] }, 0],
-        },
-        lastPurchaseRate: {
-          $ifNull: [{ $arrayElemAt: ['$purchaseData.lastPurchaseRate', 0] }, 0],
-        },
-        saleQty: {
-          $ifNull: [{ $arrayElemAt: ['$salesData.qty', 0] }, 0],
-        },
-
-        // ---------- Transaction-based quantities ----------
-        returnInQty: {
-          // SALE_RETURN → stock comes back IN
-          $sum: {
-            $map: {
-              input: '$transactions',
-              as: 'tx',
-              in: {
-                $cond: [{ $eq: ['$$tx.transactionType', 'SALE_RETURN'] }, '$$tx.quantity', 0],
-              },
-            },
-          },
-        },
-
-        returnOutQty: {
-          // PURCHASE_RETURN → stock goes OUT
-          $sum: {
-            $map: {
-              input: '$transactions',
-              as: 'tx',
-              in: {
-                $cond: [{ $eq: ['$$tx.transactionType', 'PURCHASE_RETURN'] }, '$$tx.quantity', 0],
-              },
-            },
-          },
-        },
-
-        damageQty: {
-          $sum: {
-            $map: {
-              input: '$transactions',
-              as: 'tx',
-              in: {
-                $cond: [{ $eq: ['$$tx.transactionType', 'DAMAGE'] }, '$$tx.quantity', 0],
-              },
-            },
-          },
-        },
-
-        expiredQty: {
-          $sum: {
-            $map: {
-              input: '$transactions',
-              as: 'tx',
-              in: {
-                $cond: [{ $eq: ['$$tx.transactionType', 'EXPIRED'] }, '$$tx.quantity', 0],
-              },
-            },
-          },
-        },
-
-        // ✅ FIXED: adjustmentQty now = sum of (direction=IN ? +qty : -qty)
-        // for ALL transaction types EXCEPT the ones already shown in their own
-        // dedicated columns (DAMAGE, EXPIRED, SALE_RETURN, PURCHASE_RETURN,
-        // PURCHASE, SALE, OPENINGSTOCK). This means generic "ADJUSTMENT",
-        // "STOCK_CORRECTION", "NEW_PURCHASE", "FREE_STOCK", "INTERNAL_USE",
-        // "STOCK_REDUCE" — or any brand-new reason type added later — is
-        // automatically picked up correctly, with no whitelist to maintain.
+        purchaseQty: first('$purchaseData.totalQty'),
+        purchaseTotalValue: first('$purchaseData.totalValue'),
+        lastPurchaseRate: first('$purchaseData.lastPurchaseRate'),
+        saleQty: first('$salesData.qty'),
+        returnInQty: sumType('SALE_RETURN'),
+        returnOutQty: sumType('PURCHASE_RETURN'),
+        damageQty: sumType('DAMAGE'),
+        expiredQty: sumType('EXPIRED'),
         adjustmentQty: {
           $sum: {
             $map: {
@@ -1589,24 +1448,14 @@ export const getStockBalance = async (filters = {}) => {
             },
           },
         },
-
         closingStock: '$currentStock',
       },
     },
-
-    // ===================
-    // RATE CALCULATIONS
-    // (done in a separate $addFields so we can reference fields set above)
-    // ===================
     {
       $addFields: {
-        // Opening stock rate = openingStockValue / openingStock  (0 if no opening stock)
         openingStockRate: {
           $cond: [{ $gt: ['$openingStock', 0] }, { $divide: ['$openingStockValue', '$openingStock'] }, 0],
         },
-
-        // Average Purchase Rate
-        // = (openingStockValue + totalPurchaseValue) / (openingStock + purchaseQty)
         avgRate: {
           $cond: [
             { $gt: [{ $add: ['$openingStock', '$purchaseQty'] }, 0] },
@@ -1621,56 +1470,7 @@ export const getStockBalance = async (filters = {}) => {
         },
       },
     },
-
-    // ===================
-    // TRANSACTION TYPE FILTER
-    // ===================
-    ...(transactionType
-      ? [
-          {
-            $match: (() => {
-              switch (transactionType) {
-                case 'DAMAGE':
-                  return {
-                    damageQty: { $gt: 0 },
-                  };
-
-                case 'EXPIRED':
-                  return {
-                    expiredQty: { $gt: 0 },
-                  };
-
-                case 'PURCHASE':
-                  return {
-                    purchaseQty: { $gt: 0 },
-                  };
-
-                case 'SALE':
-                  return {
-                    saleQty: { $gt: 0 },
-                  };
-
-                case 'PURCHASE_RETURN':
-                  return {
-                    returnOutQty: { $gt: 0 },
-                  };
-
-                case 'SALE_RETURN':
-                  return {
-                    returnInQty: { $gt: 0 },
-                  };
-
-                default:
-                  return {};
-              }
-            })(),
-          },
-        ]
-      : []),
-
-    // ===================
-    // STOCK RANGE FILTER
-    // ===================
+    ...(typeFields[transactionType] ? [{ $match: { [typeFields[transactionType]]: { $gt: 0 } } }] : []),
     ...(minStock || maxStock
       ? [
           {
@@ -1683,56 +1483,29 @@ export const getStockBalance = async (filters = {}) => {
           },
         ]
       : []),
-
-    // ===================
-    // RESPONSE
-    // ===================
     {
       $project: {
         _id: 0,
-
         itemDescription: '$name',
-
         openingStock: 1,
-
         purchaseQty: 1,
-
         saleQty: 1,
-
         returnInQty: 1,
-
         returnOutQty: 1,
-
         damageQty: 1,
-
         expiredQty: 1,
-
         adjustmentQty: 1,
-
         closingStock: 1,
-
-        // Average Purchase Rate
-        // = (openingStockValue + totalPurchaseValue) / (openingStock + purchaseQty)
         avgRate: { $ifNull: ['$avgRate', 0] },
-
-        // Average Stock Value = closingStock × avgRate
-        averageStockValue: {
-          $multiply: ['$closingStock', { $ifNull: ['$avgRate', 0] }],
-        },
-
-        // Current Stock Value = closingStock × lastPurchaseRate
-        // Fallback: if no purchase in this FY → use openingStockRate
+        averageStockValue: { $multiply: ['$closingStock', { $ifNull: ['$avgRate', 0] }] },
         currentStockValue: {
           $multiply: [
             '$closingStock',
-            {
-              $cond: [{ $gt: ['$lastPurchaseRate', 0] }, '$lastPurchaseRate', '$openingStockRate'],
-            },
+            { $cond: [{ $gt: ['$lastPurchaseRate', 0] }, '$lastPurchaseRate', '$openingStockRate'] },
           ],
         },
       },
     },
-
     { $sort: { itemDescription: 1 } },
   ]);
 

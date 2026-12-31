@@ -149,14 +149,13 @@ export const takeStockSnapshot = async (purchase, session) => {
   };
 };
 
-const round3 = (n) => Math.round((Number(n) + Number.EPSILON) * 1000) / 1000;
+const round3 = (n) => Math.round((Number(n) + Number.EPSILON) * 1e6) / 1e6;
 const expiryValue = (b) => (b.expiryDate ? +new Date(b.expiryDate) : Infinity);
 
 export const assertNothingOversold = async (store, snapshot, session) => {
   const storeDoc = await Store.findById(store).select('settings.stockManagement').session(session).lean();
   if (!storeDoc?.settings?.stockManagement) return;
 
-  // Block only when the total product stock cannot cover the removed quantity
   const products = await Product.find({
     _id: { $in: [...snapshot.products.keys()] },
     type: { $ne: 'service' },
@@ -166,11 +165,10 @@ export const assertNothingOversold = async (store, snapshot, session) => {
   for (const p of products) {
     const floor = Math.min(snapshot.products.get(String(p._id)), 0);
     if (p.currentStock >= floor) continue;
-    const message = `${p.name}: not enough stock, ${round3(floor - p.currentStock)} unit(s) are already sold`;
+    const message = `${p.name}: not enough stock, ${round3(floor - p.currentStock)} ${p.unit || 'unit(s)'} already sold`;
     throw new ApiError(409, message, [{ source: 'body', field: 'items', message }]);
   }
 
-  // Stock is enough: cover a short batch from the other batches of the same product
   const batches = await ProductBatch.find({
     _id: { $in: [...snapshot.batches.keys()] },
     quantity: { $lt: 0 },

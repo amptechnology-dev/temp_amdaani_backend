@@ -10,6 +10,7 @@ import { adjustProductStock } from './product.service.js';
 import { isBatchTrackingOn, DEFAULT_BATCH_NO } from './batch.service.js';
 import { Store } from '../models/store.model.js';
 import { ApiError } from '../utils/responseHandler.js';
+import { stockQtyOf, perStockUnit } from '../utils/units.js';
 
 const CONFIG = {
   sale: { Model: Invoice, numberField: 'invoiceNumber', partyField: 'customerName', prefix: 'SR' },
@@ -34,7 +35,6 @@ const isGstExpired = (billDate) => {
   return new Date() > new Date(fyEndYear, 10, 30, 23, 59, 59);
 };
 
-// Bill + protita line e koto ferot deoa jabe
 const loadBill = async ({ store, type, refId }, session = null) => {
   const { Model } = CONFIG[type];
   const bill = await Model.findOne({ _id: refId, store }).session(session).lean();
@@ -52,7 +52,6 @@ const loadBill = async ({ store, type, refId }, session = null) => {
     })
   );
 
-  // Bill level discount sob item e anupate bhag hobe. Extra charges ferot hobe na.
   const itemsTotal = bill.items.reduce((s, i) => s + Number(i.total || 0), 0);
   const factor = itemsTotal > 0 ? Math.max(itemsTotal - Number(bill.discountTotal || 0), 0) / itemsTotal : 0;
 
@@ -61,7 +60,7 @@ const loadBill = async ({ store, type, refId }, session = null) => {
     itemId: String(item._id),
     name: item.name,
     soldQty: item.quantity,
-    returnable: Math.max(Number((item.quantity - (returned.get(String(item._id)) || 0)).toFixed(3)), 0),
+    returnable: Math.max(Number((item.quantity - (returned.get(String(item._id)) || 0)).toFixed(6)), 0),
     unitValue: (Number(item.total || 0) / item.quantity) * factor,
     gstRate: bill.type === 'non-gst' ? 0 : Number(item.gstRate || 0),
   }));
@@ -111,6 +110,8 @@ const moveStock = async ({ store, type, bill, line, quantity, isDamaged }, sessi
   if (!product || product.type === 'service') return [];
 
   const isSale = type === 'sale';
+  const stockQty = Number(((quantity * stockQtyOf(item)) / item.quantity).toFixed(6));
+
   if (isSale) {
     const deducted = await StockTransaction.exists({
       saleId: bill._id,
@@ -128,7 +129,7 @@ const moveStock = async ({ store, type, bill, line, quantity, isDamaged }, sessi
     const batch =
       (await ProductBatch.findOne({ ...q, batchNo }).session(session)) ||
       (await ProductBatch.findOne({ ...q, isOpening: true }).session(session));
-    if (!batch || batch.quantity < quantity) {
+    if (!batch || batch.quantity < stockQty) {
       throw new ApiError(400, `${product.name}: not enough stock in batch ${batchNo}`);
     }
     batchId = batch._id;
@@ -138,7 +139,7 @@ const moveStock = async ({ store, type, bill, line, quantity, isDamaged }, sessi
     const txn = await adjustProductStock(
       {
         productId: product._id,
-        rate: isSale ? item.sellingPrice : item.rate,
+        rate: perStockUnit(item, isSale ? item.sellingPrice : item.rate),
         batchId,
         adjustBatch: Boolean(batchId),
         transactionType,
@@ -151,10 +152,10 @@ const moveStock = async ({ store, type, bill, line, quantity, isDamaged }, sessi
     return { txnId: txn._id, product: product._id, batch: batchId || undefined, delta: qty };
   };
 
-  if (!isSale) return [await move(StockTransactionType.PURCHASE_RETURN, -quantity, 'Purchase return')];
+  if (!isSale) return [await move(StockTransactionType.PURCHASE_RETURN, -stockQty, 'Purchase return')];
 
-  const moves = [await move(StockTransactionType.SALE_RETURN, quantity, 'Sale return')];
-  if (isDamaged) moves.push(await move(StockTransactionType.DAMAGE, -quantity, 'Damaged return'));
+  const moves = [await move(StockTransactionType.SALE_RETURN, stockQty, 'Sale return')];
+  if (isDamaged) moves.push(await move(StockTransactionType.DAMAGE, -stockQty, 'Damaged return'));
   return moves;
 };
 
@@ -172,10 +173,11 @@ const buildReturn = async ({ store, userId, type, refId, items, reason, refundMe
     type === 'sale' && bill.customer
       ? await mongoose.model('Customer').findById(bill.customer).select('state').session(session).lean()
       : null;
+
   for (const [itemId, { quantity, isDamaged }] of picked) {
     const line = lines.find((l) => l.itemId === itemId);
     if (!line) throw new ApiError(400, 'Item does not belong to this bill');
-    if (quantity > line.returnable + 0.0005) {
+    if (quantity > line.returnable + 0.000001) {
       throw new ApiError(400, `${line.name}: only ${line.returnable} can be returned`);
     }
 
@@ -189,6 +191,7 @@ const buildReturn = async ({ store, userId, type, refId, items, reason, refundMe
       hsn: line.item.hsn,
       unit: line.item.unit,
       quantity,
+      stockQty: Number(((quantity * stockQtyOf(line.item)) / line.item.quantity).toFixed(6)),
       gstRate: line.gstRate,
       taxableValue,
       gstAmount: round2(total - taxableValue),
@@ -199,9 +202,8 @@ const buildReturn = async ({ store, userId, type, refId, items, reason, refundMe
     stockMoves.push(...(await moveStock({ store, type, bill, line, quantity, isDamaged }, session)));
   }
 
-  // Round off er jonno full return e jeno 40-50 poisa due na thake
   const remaining = round2(bill.grandTotal - (bill.returnedAmount || 0));
-  const isFullReturn = lines.every((l) => l.returnable - (picked.get(l.itemId)?.quantity || 0) < 0.0005);
+  const isFullReturn = lines.every((l) => l.returnable - (picked.get(l.itemId)?.quantity || 0) < 0.000001);
   let totalAmount = round2(returnItems.reduce((s, i) => s + i.total, 0));
   if (isFullReturn && Math.abs(remaining - totalAmount) < 1) totalAmount = remaining;
   totalAmount = Math.min(totalAmount, remaining);
@@ -438,7 +440,6 @@ export const getReturnGstRows = async ({ store, type, startDate, endDate }) => {
   );
 };
 
-// P&L: item er qty ar total theke return minus
 export const deductReturnedItems = async (invoices) => {
   const returns = await BillReturn.find({ refId: { $in: invoices.map((i) => i._id) }, ...ACTIVE }).lean();
   const map = new Map();
@@ -456,9 +457,11 @@ export const deductReturnedItems = async (invoices) => {
       const s = map.get(String(item._id));
       if (!s) continue;
       const left = Math.max(item.quantity - s.qty, 0);
+      const ratio = item.quantity ? stockQtyOf(item) / item.quantity : 1;
       item.total = item.quantity ? (item.total * left) / item.quantity : 0;
       item.quantity = left;
-      item.damagedQty = s.damaged;
+      item.stockQty = left * ratio;
+      item.damagedQty = s.damaged * ratio;
     }
   }
 };

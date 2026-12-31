@@ -25,6 +25,18 @@ import {
   reconcileProductBatch,
 } from './batch.service.js';
 import { netOfReturns } from './return.service.js';
+import { toStockQty, stockQtyOf, perStockUnit } from '../utils/units.js';
+
+// bill quantity in the product's own stock unit
+export const withStockQty = async (items, session = null) => {
+  const result = [];
+  for (const raw of items) {
+    const item = raw.toObject ? raw.toObject() : raw;
+    const product = item.product ? await Product.findById(item.product).select('unit').session(session).lean() : null;
+    result.push({ ...item, stockQty: toStockQty(item, product?.unit) });
+  }
+  return result;
+};
 
 export const createProduct = async (data, session = null) => {
   try {
@@ -123,6 +135,7 @@ export const createProduct = async (data, session = null) => {
 export const queryProduct = async (filters = {}, options = {}) => {
   const { page = 1, limit = 20, sortBy = 'createdAt', order = 'desc' } = options;
   const sort = { [sortBy]: order === 'desc' ? -1 : 1 };
+  const stockQty = { $ifNull: ['$items.stockQty', '$items.quantity'] };
 
   const aggregate = Product.aggregate([
     { $match: filters },
@@ -144,17 +157,10 @@ export const queryProduct = async (filters = {}, options = {}) => {
           { $unwind: '$items' },
           {
             $match: {
-              $expr: {
-                $and: [{ $eq: ['$items.product', '$$productId'] }, { $eq: ['$status', 'active'] }],
-              },
+              $expr: { $and: [{ $eq: ['$items.product', '$$productId'] }, { $eq: ['$status', 'active'] }] },
             },
           },
-          {
-            $group: {
-              _id: '$$productId',
-              totalQuantity: { $sum: '$items.quantity' },
-            },
-          },
+          { $group: { _id: '$$productId', totalQuantity: { $sum: stockQty } } },
         ],
         as: 'invoiceStats',
       },
@@ -167,7 +173,7 @@ export const queryProduct = async (filters = {}, options = {}) => {
           { $match: { type: 'sale', status: 'active', $expr: { $eq: ['$store', '$$storeId'] } } },
           { $unwind: '$items' },
           { $match: { $expr: { $eq: ['$items.product', '$$productId'] } } },
-          { $group: { _id: null, qty: { $sum: '$items.quantity' } } },
+          { $group: { _id: null, qty: { $sum: stockQty } } },
         ],
         as: 'returnStats',
       },
@@ -187,25 +193,10 @@ export const queryProduct = async (filters = {}, options = {}) => {
         },
       },
     },
-    // FIX: use $project with explicit 0 only for invoiceStats
-    // all other fields are preserved with $$ROOT trick
-    {
-      $project: {
-        invoiceStats: 0,
-        returnStats: 0,
-      },
-    },
+    { $project: { invoiceStats: 0, returnStats: 0 } },
   ]);
 
-  const paginationOptions = {
-    page,
-    limit,
-    sort,
-    lean: true,
-    leanWithId: false,
-  };
-
-  return Product.aggregatePaginate(aggregate, paginationOptions);
+  return Product.aggregatePaginate(aggregate, { page, limit, sort, lean: true, leanWithId: false });
 };
 
 export const getProductById = async (id) => {
@@ -358,50 +349,33 @@ export const deleteProductById = async (id) => {
 };
 
 export const findOrCreateProduct = async (store, data, session = null) => {
-  // ✅ If product ID already provided, just use it — never update it
-  if (data._id) return data._id;
-
-  // ✅ If product exists by name, return its ID — never update it
-  const existingProduct = await Product.exists({ name: data.name, store }).session(session);
-  if (existingProduct) return existingProduct._id;
-
-  // ✅ No product found — return null instead of creating one
-  // The invoice item already has all the data it needs (name, price, gstRate etc.)
-  return null;
+  const id = data.product?._id || data.product || data._id;
+  if (id && mongoose.isValidObjectId(id) && (await Product.exists({ _id: id, store }).session(session))) {
+    return id;
+  }
+  const existing = await Product.exists({ name: data.name, store }).session(session);
+  return existing?._id || null;
 };
 
 export const getAllProductsWithSales = async (storeId, startDate, endDate, search = '') => {
   const start = startDate instanceof Date ? startDate : null;
   const end = endDate instanceof Date ? endDate : null;
-
-  if (end) {
-    end.setHours(23, 59, 59, 999);
-  }
+  if (end) end.setHours(23, 59, 59, 999);
 
   return Product.aggregate([
     {
       $match: {
         store: new mongoose.Types.ObjectId(storeId),
-        name: { $regex: search, $options: 'i' },
+        name: { $regex: escapeRegex(search), $options: 'i' },
       },
     },
-
     {
       $lookup: {
         from: 'invoices',
         let: { productId: '$_id' },
-
         pipeline: [
           { $unwind: '$items' },
-
-          {
-            $match: {
-              $expr: {
-                $eq: ['$items.product', '$$productId'],
-              },
-            },
-          },
-
+          { $match: { $expr: { $eq: ['$items.product', '$$productId'] } } },
           {
             $match: {
               store: new mongoose.Types.ObjectId(storeId),
@@ -415,24 +389,17 @@ export const getAllProductsWithSales = async (storeId, startDate, endDate, searc
                     : {}),
             },
           },
-
           {
             $group: {
               _id: null,
-              totalQuantity: { $sum: '$items.quantity' },
-              totalRevenue: {
-                $sum: {
-                  $multiply: ['$items.quantity', '$items.sellingPrice'],
-                },
-              },
+              totalQuantity: { $sum: { $ifNull: ['$items.stockQty', '$items.quantity'] } },
+              totalRevenue: { $sum: { $multiply: ['$items.quantity', '$items.sellingPrice'] } },
             },
           },
         ],
-
         as: 'salesData',
       },
     },
-
     {
       $project: {
         name: 1,
@@ -440,26 +407,12 @@ export const getAllProductsWithSales = async (storeId, startDate, endDate, searc
         hsn: 1,
         unit: 1,
         sellingPrice: 1,
-        totalSold: {
-          $ifNull: [{ $arrayElemAt: ['$salesData.totalQuantity', 0] }, 0],
-        },
-        totalRevenue: {
-          $ifNull: [{ $arrayElemAt: ['$salesData.totalRevenue', 0] }, 0],
-        },
+        totalSold: { $ifNull: [{ $arrayElemAt: ['$salesData.totalQuantity', 0] }, 0] },
+        totalRevenue: { $ifNull: [{ $arrayElemAt: ['$salesData.totalRevenue', 0] }, 0] },
       },
     },
-
-    {
-      $match: {
-        totalSold: { $gt: 0 },
-      },
-    },
-
-    {
-      $sort: {
-        totalRevenue: -1,
-      },
-    },
+    { $match: { totalSold: { $gt: 0 } } },
+    { $sort: { totalRevenue: -1 } },
   ]);
 };
 
@@ -534,27 +487,25 @@ export { adjustProductStockForSale };
 
 export const reverseStockAfterPurchaseDelete = async (purchase, session = null) => {
   const { items = [], date, _id: purchaseId } = purchase;
-
   if (!items.length) return;
 
-  // ✅ Delete old stock transactions tied to this purchase
   await StockTransaction.deleteMany({ purchaseId }, { session });
 
-  // ✅ Reverse each item by applying negative quantity
   for (const item of items) {
+    const rate = perStockUnit(item, item.rate);
+
     await adjustProductStock(
       {
         productId: item.product,
         date: date || new Date(),
         transactionType: StockTransactionType.PURCHASE_REVERSE,
-        quantity: -item.quantity, // negative to subtract stock
-        rate: item.rate,
+        quantity: -stockQtyOf(item),
+        rate,
+        mrp: Number(item.mrp) > 0 ? perStockUnit(item, item.mrp) : undefined,
         batchId: item.batch,
         purchaseId,
-        purchasePrice: item.rate,
-        remarks: `Purchase reversed for ${item.quantity} units`,
-        salePrice: item.sellingPrice,
-        sellingDiscount: item.sellingDiscount,
+        purchasePrice: rate,
+        remarks: `Purchase reversed for ${stockQtyOf(item)} units`,
       },
       session
     );
@@ -824,27 +775,28 @@ export const getStockTransactionsByProduct = async (productId, filters = {}, opt
 
 export const updateStockAfterPurchase = async (purchase, session = null) => {
   const { items = [], date } = purchase;
-  if (!items.length) return;
 
   for (const item of items) {
+    const rate = perStockUnit(item, item.rate);
+
     await adjustProductStock(
       {
         productId: item.product,
         date: date || new Date(),
         transactionType: StockTransactionType.PURCHASE,
-        quantity: item.quantity,
-        rate: item.rate,
-        mrp: item.mrp,
+        quantity: stockQtyOf(item),
+        rate,
+        mrp: Number(item.mrp) > 0 ? perStockUnit(item, item.mrp) : undefined,
         batchId: item.batch,
         purchaseId: purchase._id,
-        purchasePrice: item.rate,
-        remarks: `Purchase added for ${item.quantity} units`,
-        purchaseDiscount: item.purchaseDiscount,
+        purchasePrice: rate,
+        remarks: `Purchase added for ${stockQtyOf(item)} units`,
+        purchaseDiscount: item.purchaseDiscount != null ? perStockUnit(item, item.purchaseDiscount) : undefined,
         purchaseDiscountType: item.purchaseDiscountType,
         purchaseDiscountPercentage: item.purchaseDiscountPercentage,
         isPurchaseTaxInclusive: item.isPurchaseTaxInclusive,
         hsn: item.hsn,
-        gstRate: item.gstRate, // purchase GST, product e purchaseGstRate hishebe jabe
+        gstRate: item.gstRate,
       },
       session
     );
@@ -878,42 +830,22 @@ export const onlyupdateStockAfterPurchase = async (purchase, session = null) => 
 };
 
 export const reverseStockAfterSale = async (sale, session = null) => {
-  const { items = [], date, _id: saleId } = sale;
-  if (!items.length) return;
+  const query = { saleId: sale._id, transactionType: StockTransactionType.SALE };
+  const sold = await StockTransaction.find(query).session(session);
+  if (!sold.length) return;
 
-  // Only give stock back if this sale really deducted it earlier.
-  // (Old invoices made while stock management was OFF have no SALE
-  // transaction, so they must not add phantom stock. This also stops
-  // double reversal on a cancelled invoice.)
-  const deducted = await StockTransaction.exists({
-    saleId,
-    transactionType: StockTransactionType.SALE,
-  }).session(session);
-  if (!deducted) return;
+  await StockTransaction.deleteMany(query, { session });
 
-  // Delete old SALE stock transactions tied to this sale
-  await StockTransaction.deleteMany(
-    {
-      saleId,
-      transactionType: StockTransactionType.SALE, // only SALE txns, not prior reversals
-    },
-    { session }
-  );
-
-  // Give the stock back for each item
-  for (const item of items) {
-    // inline items (no linked product) never touched stock
-    if (!item.product) continue;
-
+  for (const t of sold) {
     await adjustProductStockForSale(
       {
-        productId: item.product,
-        date: date || new Date(),
+        productId: t.product,
+        date: sale.date || new Date(),
         transactionType: StockTransactionType.SALE_REVERSE,
-        quantity: item.previousQuantity ?? item.quantity, // positive = stock comes back
-        rate: item.rate ?? item.salePrice ?? 0,
-        saleId,
-        remarks: `Sale reversed for ${item.previousQuantity ?? item.quantity} units`,
+        quantity: t.quantity,
+        rate: t.rate,
+        saleId: sale._id,
+        remarks: `Sale reversed for ${t.quantity} units`,
       },
       session
     );
@@ -921,48 +853,16 @@ export const reverseStockAfterSale = async (sale, session = null) => {
 };
 
 export const createupdateStockAfterSale = async (sale, session = null, { allowNegativeStock = false } = {}) => {
-  const { items = [] } = sale;
-  if (!items.length) return;
-
-  // Stock is always deducted now, even when stock management is OFF.
-  // adjustProductStockForSale only blocks negative stock when management is ON
-  // (and skipStockCheck is false), so OFF stores can go negative freely.
-  for (const item of items) {
-    // item.product may be a populated Mongoose document, extract _id safely
+  for (const item of sale.items || []) {
     const productId = item.product?._id ?? item.product;
     if (!productId) continue;
 
-    const quantity = Number(item.quantity ?? item.qty ?? 0);
+    const product = await Product.findById(productId).select('unit').session(session).lean();
+    const quantity = item.stockQty ?? toStockQty(item, product?.unit);
     if (!quantity) continue;
 
-    await adjustProductStockForSale(
-      {
-        productId,
-        date: sale.invoiceDate || new Date(),
-        transactionType: StockTransactionType.SALE,
-        quantity: -quantity, // negative = OUT
-        rate: item.sellingPrice ?? item.rate ?? item.price ?? 0,
-        saleId: sale._id,
-        remarks: `Sale deducted for ${quantity} units`,
-        // voice / image bill where the user said "yes, continue with negative stock"
-        skipStockCheck: allowNegativeStock,
-      },
-      session
-    );
-  }
-};
-
-export const updateStockAfterSale = async (sale, session = null) => {
-  const { items = [] } = sale;
-  if (!items.length) return;
-
-  for (const item of items) {
-    // item.product may be a populated Mongoose document, extract _id safely
-    const productId = item.product?._id ?? item.product;
-    if (!productId) continue;
-
-    const quantity = Number(item.quantity ?? item.qty ?? 0);
-    if (!quantity) continue;
+    const billQty = Number(item.quantity ?? item.qty);
+    const price = Number(item.sellingPrice ?? item.rate ?? item.price ?? 0);
 
     await adjustProductStockForSale(
       {
@@ -970,14 +870,17 @@ export const updateStockAfterSale = async (sale, session = null) => {
         date: sale.invoiceDate || new Date(),
         transactionType: StockTransactionType.SALE,
         quantity: -quantity,
-        rate: item.sellingPrice ?? item.rate ?? item.price ?? 0,
+        rate: (price * billQty) / quantity,
         saleId: sale._id,
         remarks: `Sale deducted for ${quantity} units`,
+        skipStockCheck: allowNegativeStock,
       },
       session
     );
   }
 };
+
+export const updateStockAfterSale = (sale, session = null) => createupdateStockAfterSale(sale, session);
 
 export const carryForwardStockToNextFinancialYear = async (storeId) => {
   const store = await Store.findById(storeId);
@@ -1431,29 +1334,22 @@ const isStockManagementOn = async (storeId, session = null) => {
 export const assertSufficientStock = async ({ storeId, items, session, alreadyReserved = new Map() }) => {
   if (!(await isStockManagementOn(storeId, session))) return;
 
-  const requiredMap = new Map();
-  for (const item of items) {
-    if (!item.product) continue;
-    const pid = String(item.product);
-    requiredMap.set(pid, (requiredMap.get(pid) || 0) + Number(item.quantity || 0));
-  }
-  if (!requiredMap.size) return;
+  const ids = items.filter((i) => i.product).map((i) => String(i.product?._id ?? i.product));
+  if (!ids.length) return;
 
-  const products = await Product.find({
-    _id: { $in: Array.from(requiredMap.keys()) },
-    store: storeId,
-    type: { $ne: 'service' },
-  })
-    .select('name currentStock')
+  const products = await Product.find({ _id: { $in: ids }, store: storeId, type: { $ne: 'service' } })
+    .select('name currentStock unit')
     .session(session);
 
   const errors = [];
   for (const product of products) {
     const pid = String(product._id);
-    const required = requiredMap.get(pid) || 0;
+    const required = items
+      .filter((i) => String(i.product?._id ?? i.product) === pid)
+      .reduce((sum, i) => sum + toStockQty(i, product.unit), 0);
     const available = Number(product.currentStock || 0) + (alreadyReserved.get(pid) || 0);
 
-    if (available - required < 0) {
+    if (required - available > 1e-6) {
       errors.push({
         source: 'body',
         field: 'items',

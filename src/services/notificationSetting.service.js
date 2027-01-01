@@ -1,4 +1,4 @@
-import { NotificationSetting } from '../models/notificationSetting.model';
+import { NotificationSetting } from '../models/notificationSetting.model.js';
 
 export const createSetting = async (payload) => {
   const existingSetting = await NotificationSetting.findOne({

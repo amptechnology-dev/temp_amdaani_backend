@@ -46,6 +46,18 @@ const PlanSchema = new mongoose.Schema({
     maxAmount: { type: Number, default: 0, min: 0 },
   },
   isActive: { type: Boolean, default: true },
+  reminder: {
+    mode: { type: String, enum: ['default', 'custom', 'off'], default: 'default' },
+    daysBefore: { type: [Number], default: [2, 0, -1] },
+    startHour: { type: Number, default: 10, min: 0, max: 23 },
+    endHour: { type: Number, default: 20, min: 1, max: 24 },
+    title: { type: String, default: 'Subscription reminder', trim: true },
+    messages: {
+      before: { type: String, default: 'Your {plan} plan expires in {days} day(s). Renew now.' },
+      today: { type: String, default: 'Your {plan} plan expires today. Renew now.' },
+      after: { type: String, default: 'Your {plan} plan has expired. Renew to continue.' },
+    },
+  },
 });
 
 export const Plan = mongoose.model('Plan', PlanSchema);

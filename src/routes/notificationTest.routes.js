@@ -5,7 +5,7 @@ import { Subscription } from '../models/subscription.model.js';
 import { NotificationSetting } from '../models/notificationSetting.model.js';
 import { NotificationLog } from '../models/notificationLog.model.js';
 import { sendPushNotification } from '../services/push.service.js';
-import { buildMessage, sendExpiryNotifications } from '../services/expiryNotification.service.js';
+import { buildMessage, getPlanConfig, sendExpiryNotifications } from '../services/expiryNotification.service.js';
 import { ApiError, ApiResponse } from '../utils/responseHandler.js';
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -15,8 +15,9 @@ const istDay = (date) => Math.floor((new Date(date).getTime() + IST) / DAY);
 const router = Router();
 router.use(authenticate, authorizeRoles('super-admin'));
 router.use((req, res, next) => {
-  if (process.env.ALLOW_NOTIFICATION_TEST !== 'true')
+  if (process.env.ALLOW_NOTIFICATION_TEST !== 'true') {
     return next(new ApiError(403, 'Notification testing is disabled'));
+  }
   next();
 });
 
@@ -51,8 +52,11 @@ router.post(
       (await NotificationSetting.findOne({ type: 'subscription_expiry' })) ||
       new NotificationSetting({ type: 'subscription_expiry' });
 
+    await sub.populate('plan', 'reminder');
+    const config = getPlanConfig(sub.plan, setting) || setting;
     const days = istDay(sub.endDate) - istDay(Date.now());
-    const data = await sendPushNotification(sub.store, setting.title, buildMessage(setting, sub.planName, days));
+    const data = await sendPushNotification(sub.store, config.title, buildMessage(config, sub.planName, days));
+
     return new ApiResponse(200, data, 'Notification sent').send(res);
   })
 );

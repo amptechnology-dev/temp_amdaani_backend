@@ -10,6 +10,17 @@ const usageLimits = yup.object().shape({
   unlimited: yup.boolean().default(false),
 });
 
+const reminder = yup
+  .object({
+    mode: yup.string().oneOf(['default', 'custom', 'off']),
+    daysBefore: yup.array(yup.number().integer().min(-365).max(365)),
+    startHour: yup.number().integer().min(0).max(23),
+    endHour: yup.number().integer().min(1).max(24),
+    title: yup.string(),
+    messages: yup.object({ before: yup.string(), today: yup.string(), after: yup.string() }),
+  })
+  .default(undefined);
+
 const features = yup.array().of(
   yup.object().shape({
     name: yup.string(),
@@ -66,6 +77,7 @@ export const createPlan = {
     features,
     ai,
     isActive: yup.boolean().default(true),
+    reminder
   }),
 };
 
@@ -89,5 +101,7 @@ export const updatePlan = {
     features,
     ai,
     isActive: yup.boolean(),
+    reminder
   }),
 };
+

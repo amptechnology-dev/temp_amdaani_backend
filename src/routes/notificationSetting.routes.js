@@ -13,8 +13,7 @@ router.get("/", controller.getSettings);
 
 router.get("/:id", controller.getSetting);
 
-router.patch("/:id", controller.updateSetting);
-
-router.delete("/:id", controller.deleteSetting);
+router.patch("/:id", authorizeRoles('super-admin'), controller.updateSetting);
+router.delete("/:id", authorizeRoles('super-admin'), controller.deleteSetting);
 
 export default router;

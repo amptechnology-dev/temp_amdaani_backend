@@ -111,7 +111,6 @@ const invoiceSchema = new mongoose.Schema(
     status: { type: String, enum: ['active', 'cancelled'], default: 'active' },
     edited: { type: Boolean, default: false },
     name: { type: String, trim: true },
-    type: { type: String },
     tagline: String,
     ownershipType: String,
     gstNumber: { type: String, trim: true, uppercase: true },

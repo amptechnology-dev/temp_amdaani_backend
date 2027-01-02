@@ -19,12 +19,27 @@ const imageUpload = multer({
   limits: { fileSize: 8 * 1024 * 1024 },
 });
 
+const dropNulls = (value) => {
+  if (Array.isArray(value)) return value.map(dropNulls);
+  if (value?.constructor !== Object) return value;
+  return Object.fromEntries(
+    Object.entries(value)
+      .filter(([, v]) => v !== null)
+      .map(([k, v]) => [k, dropNulls(v)])
+  );
+};
+
+const stripNullBody = (req, res, next) => {
+  req.body = dropNulls(req.body);
+  next();
+};
+
 const router = Router();
 
 router.use(authenticate);
 router
   .route('/')
-  .post(checkActiveSubscription, validate(invoiceSchema.createInvoice), invoiceController.createInvoice)
+  .post(checkActiveSubscription, stripNullBody, validate(invoiceSchema.createInvoice), invoiceController.createInvoice)
   .get(invoiceController.getInvoices);
 router.route('/id/:id').get(invoiceController.getInvoiceById).put(invoiceController.updateInvoice);
 router.route('/last').get(invoiceController.getLastInvoice);

@@ -25,8 +25,8 @@ const validate = (schema) => async (req, res, next) => {
     }
   }
 
-  // If there are validation errors, pass them to the next error handler
   if (errors.length) {
+    console.log('VALIDATION ERRORS:', errors, JSON.stringify(req.body));
     return next(new ApiError(400, 'Validation Error', errors));
   }
   next();

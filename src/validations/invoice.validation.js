@@ -16,6 +16,40 @@ const looseDate = (label) =>
     })
     .typeError(`Invalid ${label}`);
 
+// app যে format-এই invoice date পাঠাক, পড়ার চেষ্টা করে
+const parseInvoiceDate = (raw) => {
+  if (typeof raw === 'number') return new Date(raw);
+
+  const text = String(raw ?? '').trim();
+
+  // 2027-01-02 বা ISO
+  if (/^\d{4}-\d{2}-\d{2}/.test(text)) return new Date(text);
+
+  // timestamp string
+  if (/^\d{13}$/.test(text)) return new Date(Number(text));
+
+  // 02-01-2027 বা 02/01/2027 (দিন আগে)
+  const dmy = text.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})/);
+  if (dmy) return new Date(Date.UTC(+dmy[3], +dmy[2] - 1, +dmy[1]));
+
+  // 02 Jan 2027
+  const named = text.match(/^(\d{1,2})[ -]([A-Za-z]{3,})[ ,-]+(\d{4})/);
+  if (named) return new Date(`${named[1]} ${named[2]} ${named[3]} UTC`);
+
+  return new Date(text);
+};
+
+const invoiceDateSchema = yup
+  .date()
+  .transform((value, original) => {
+    const date = parseInvoiceDate(original);
+    if (!Number.isNaN(date.getTime())) return date;
+
+    console.warn('Unreadable invoiceDate, using today:', JSON.stringify(original));
+    return new Date();
+  })
+  .default(() => new Date());
+
 const invoiceItemSchema = yup.object().shape({
   product: yup
     .string()
@@ -69,10 +103,7 @@ export const createInvoice = {
     customerPostalCode: yup.string().nullable().trim().max(10),
     customerGstNumber: yup.string().nullable().trim().max(255).uppercase(),
     invoiceNumber: yup.string().required('Invoice number is required'),
-    invoiceDate: yup
-      .date()
-      .default(() => new Date())
-      .typeError('Invoice date must be a valid date'),
+    invoiceDate: invoiceDateSchema,
     type: yup.string().oneOf(['gst', 'non-gst']).default('gst'),
     items: yup.array().of(invoiceItemSchema).min(1, 'At least one item is required'),
     subTotal: yup.number().required('Sub total is required').min(0),
@@ -103,10 +134,7 @@ export const addPayment = {
   }),
   body: yup.object().shape({
     amount: yup.number().required('Amount is required').positive('Amount must be positive').round(),
-    paymentMethod: yup
-      .string()
-      .oneOf(['cash', 'card', 'upi', 'bank_transfer', 'cheque']) // ✅ underscore
-      .default('cash'),
+    paymentMethod: yup.string().oneOf(['cash', 'card', 'upi', 'bank_transfer', 'cheque']).default('cash'),
     note: yup.string(),
     status: yup.string().oneOf(['pending', 'completed', 'failed', 'refunded']),
   }),

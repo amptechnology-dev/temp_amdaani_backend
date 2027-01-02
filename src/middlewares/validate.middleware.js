@@ -26,8 +26,9 @@ const validate = (schema) => async (req, res, next) => {
   }
 
   if (errors.length) {
-    console.log('VALIDATION ERRORS:', errors, JSON.stringify(req.body));
-    return next(new ApiError(400, 'Validation Error', errors));
+    console.log('VALIDATION ERRORS:', errors);
+    const detail = errors.map((e) => `${e.field}: ${e.message}`).join(', ');
+    return next(new ApiError(400, `Validation Error - ${detail}`, errors));
   }
   next();
 };
